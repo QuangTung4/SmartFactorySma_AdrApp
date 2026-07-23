@@ -1,4 +1,6 @@
-# SmartFactory Tablet (Android)
+# SmartFactorySma_AdrApp
+
+Hệ thống tin học hóa quản lý việc kiểm tra chất lượng thiết bị trước ca làm việc vận hành qua Android app.
 
 App checklist đầu ca — Kotlin + Jetpack Compose, nối **SQL Server `SmartFactoryDB`** qua API Node.
 
@@ -13,7 +15,7 @@ Android App  →  http://10.0.2.2:3001  →  Node API  →  SQL Server SmartFact
 ### 1) API + SQL
 
 ```bat
-cd E:\ysData\source\adr_Smart_factory\server
+cd server
 npm install
 npm start
 ```
