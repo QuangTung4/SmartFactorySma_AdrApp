@@ -20,7 +20,7 @@ npm install
 npm start
 ```
 
-Chi tiết seed/login DB: [`server/README.md`](server/README.md)
+Chi tiết seed/login DB: [`server/README.md`](server/README.md) · schema: [`database/`](database/)
 
 Health: http://localhost:3001/api/health
 

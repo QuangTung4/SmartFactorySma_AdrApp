@@ -4,9 +4,12 @@ REST API nối Android tablet ↔ `SmartFactoryDB`.
 
 ## Chuẩn bị DB (một lần)
 
+Script nằm trong [`../database/`](../database/) (copy từ `E:\ysData\db\factory.sql`).
+
 ```bat
-sqlcmd -S localhost -C -E -i E:\ysData\source\SmartFactory\database\create-app-login.sql
-sqlcmd -S localhost -C -E -i E:\ysData\source\SmartFactory\database\seed-demo.sql
+sqlcmd -S localhost -C -E -i ..\database\factory.sql
+sqlcmd -S localhost -C -E -i ..\database\create-app-login.sql
+sqlcmd -S localhost -C -E -i ..\database\seed-demo.sql
 ```
 
 ```bat
