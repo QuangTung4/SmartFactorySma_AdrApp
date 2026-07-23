@@ -84,14 +84,14 @@ fun ZoneSelectScreen(
                 modifier = Modifier.padding(top = 12.dp),
             )
             Text(
-                "Chọn khu vực làm việc",
+                "Chọn bộ phận làm việc",
                 style = MaterialTheme.typography.headlineMedium,
                 color = OnSurface,
                 modifier = Modifier.padding(top = 8.dp),
             )
             Text(
                 "Đăng nhập: ${user.username}" +
-                    (user.zoneName?.let { " · Zone mặc định: $it" } ?: ""),
+                    (user.zoneName?.let { " · Bộ phận mặc định: $it" } ?: ""),
                 style = MaterialTheme.typography.bodyMedium,
                 color = Muted,
                 modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),

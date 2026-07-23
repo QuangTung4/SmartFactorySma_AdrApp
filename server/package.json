@@ -8,13 +8,15 @@
     "dev": "node --watch src/index.js",
     "seed": "node src/seed.js",
     "seed:vn": "node src/seed-vn-text.js",
-    "seed:all": "node src/seed.js && node src/seed-vn-text.js"
+    "seed:all": "node src/seed.js && node src/seed-vn-text.js",
+    "seed:past10": "node src/seed-past-10-days.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "mssql": "^11.0.1"
+    "mssql": "^11.0.1",
+    "socket.io": "^4.8.3"
   }
 }

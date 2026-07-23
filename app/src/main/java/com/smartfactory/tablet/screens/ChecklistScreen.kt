@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.smartfactory.tablet.data.AnswerState
 import com.smartfactory.tablet.data.AnswerValue
 import com.smartfactory.tablet.data.AppSession
+import com.smartfactory.tablet.data.ContentLabels
 import com.smartfactory.tablet.data.DeviceWorkStatus
 import com.smartfactory.tablet.data.MockData
 import com.smartfactory.tablet.session.AppViewModel
@@ -69,7 +70,7 @@ fun ChecklistScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
     onLogout: () -> Unit,
-    onSubmitted: () -> Unit,
+    onSubmitted: (incidentId: String?) -> Unit,
 ) {
     val device = session.devices.find { it.id == deviceId }
         ?: return
@@ -93,7 +94,7 @@ fun ChecklistScreen(
     AppShell(
         title = device.name,
         subtitle = "${device.code} · ${device.location}",
-        username = session.user?.username ?: "tablet",
+        username = ContentLabels.tablet(session.user?.username),
         showBack = true,
         onBack = onBack,
         onLogout = onLogout,
@@ -156,8 +157,8 @@ fun ChecklistScreen(
                         generalNote,
                         checkedBy,
                         percent,
-                    ) { ok ->
-                        if (ok) onSubmitted()
+                    ) { ok, incidentId ->
+                        if (ok) onSubmitted(incidentId)
                     }
                 },
                 enabled = !sendDisabled,
@@ -180,6 +181,8 @@ fun ChecklistScreen(
                 shiftLabel = session.shiftLabel,
                 sessionDate = session.sessionDate,
                 canSubmit = session.canSubmit,
+                formOpenTime = session.formOpenTime,
+                formDeadlineTime = session.formDeadlineTime,
             )
 
             Box(
@@ -205,7 +208,7 @@ fun ChecklistScreen(
                             style = MaterialTheme.typography.headlineMedium,
                         )
                         Text(
-                            "Zone: ${session.selectedZoneName ?: "-"}",
+                            "Bộ phận: ${session.selectedZoneName ?: "-"}",
                             color = OnPrimary.copy(alpha = 0.85f),
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(top = 4.dp),

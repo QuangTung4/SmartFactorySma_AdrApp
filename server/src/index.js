@@ -3,13 +3,16 @@ import cors from "cors";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
+import http from "http";
 import bcrypt from "bcryptjs";
 import { getPool, healthCheck, sql } from "./db.js";
+import { attachTypingSocket } from "./typing-socket.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
 
 const app = express();
+const httpServer = http.createServer(app);
 const PORT = Number(process.env.PORT || 3001);
 
 app.use(cors());
@@ -151,11 +154,8 @@ app.post("/api/auth/login", async (req, res) => {
       .request()
       .input("username", sql.NVarChar(50), username)
       .query(
-        `SELECT TOP 1 u.UserId, u.Username, u.PasswordHash, u.UserType, u.IsActive,
-                z.ZoneId, z.ZoneCode, z.ZoneName
+        `SELECT TOP 1 u.UserId, u.Username, u.PasswordHash, u.UserType, u.IsActive
          FROM dbo.Users u
-         LEFT JOIN dbo.UserZoneAssignments a ON a.UserId = u.UserId
-         LEFT JOIN dbo.Zones z ON z.ZoneId = a.ZoneId
          WHERE u.Username = @username`,
       );
 
@@ -173,13 +173,39 @@ app.post("/api/auth/login", async (req, res) => {
     }
     if (!ok) return res.status(401).json({ error: "Sai username hoặc mật khẩu" });
 
+    const zonesRs = await pool
+      .request()
+      .input("userId", sql.Int, row.UserId)
+      .query(
+        `SELECT z.ZoneId AS id, z.ZoneCode AS code, z.ZoneName AS name
+         FROM dbo.UserZoneAssignments a
+         INNER JOIN dbo.Zones z ON z.ZoneId = a.ZoneId
+         WHERE a.UserId = @userId
+         ORDER BY z.ZoneId`,
+      );
+    const machinesRs = await pool
+      .request()
+      .input("userId", sql.Int, row.UserId)
+      .query(
+        `SELECT m.MachineId AS id, m.MachineCode AS code
+         FROM dbo.UserMachineAssignments a
+         INNER JOIN dbo.Machines m ON m.MachineId = a.MachineId
+         WHERE a.UserId = @userId
+         ORDER BY m.MachineCode`,
+      );
+
+    const assignedZones = zonesRs.recordset;
+    const firstZone = assignedZones[0] || null;
+
     res.json({
       userId: row.UserId,
       username: row.Username,
       userType: row.UserType,
-      zoneId: row.ZoneId ?? null,
-      zoneCode: row.ZoneCode ?? null,
-      zoneName: row.ZoneName ?? null,
+      zoneId: firstZone?.id ?? null,
+      zoneCode: firstZone?.code ?? null,
+      zoneName: firstZone?.name ?? null,
+      assignedZones,
+      assignedMachines: machinesRs.recordset,
     });
   } catch (err) {
     console.error(err);
@@ -187,14 +213,25 @@ app.post("/api/auth/login", async (req, res) => {
   }
 });
 
-app.get("/api/zones", async (_req, res) => {
+app.get("/api/zones", async (req, res) => {
   try {
+    const userId = Number(req.query.userId || 0);
     const pool = await getPool();
-    const r = await pool.request().query(
-      `SELECT ZoneId AS id, ZoneCode AS code, ZoneName AS name
-       FROM dbo.Zones
-       ORDER BY ZoneId`,
-    );
+    const request = pool.request();
+    let query;
+    if (userId) {
+      request.input("userId", sql.Int, userId);
+      query = `SELECT z.ZoneId AS id, z.ZoneCode AS code, z.ZoneName AS name
+         FROM dbo.Zones z
+         INNER JOIN dbo.UserZoneAssignments a ON a.ZoneId = z.ZoneId
+         WHERE a.UserId = @userId
+         ORDER BY z.ZoneId`;
+    } else {
+      query = `SELECT ZoneId AS id, ZoneCode AS code, ZoneName AS name
+         FROM dbo.Zones
+         ORDER BY ZoneId`;
+    }
+    const r = await request.query(query);
     res.json(r.recordset);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -249,29 +286,40 @@ app.get("/api/zones/:zoneId/machines", async (req, res) => {
   try {
     const zoneId = Number(req.params.zoneId);
     const date = String(req.query.date || todayIso());
+    const userId = Number(req.query.userId || 0);
     const pool = await getPool();
-
-    const r = await pool
+    const request = pool
       .request()
       .input("zoneId", sql.Int, zoneId)
-      .input("date", sql.Date, date)
-      .query(
-        `SELECT m.MachineId AS id,
-                m.MachineCode AS code,
-                m.MachineName AS name,
-                m.ZoneId AS zoneId,
-                z.ZoneName AS location,
-                m.CurrentStatus AS machineStatus,
-                dc.CheckStatus AS checkStatus,
-                dc.CheckedBy AS checkedBy,
-                dc.SubmittedAt AS submittedAt
-         FROM dbo.Machines m
-         INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
-         LEFT JOIN dbo.DailyChecks dc
-           ON dc.MachineId = m.MachineId AND dc.CheckDate = @date
-         WHERE m.ZoneId = @zoneId
-         ORDER BY m.MachineCode`,
-      );
+      .input("date", sql.Date, date);
+
+    let whereExtra = "";
+    if (userId) {
+      request.input("userId", sql.Int, userId);
+      whereExtra = ` AND EXISTS (
+        SELECT 1 FROM dbo.UserMachineAssignments uma
+        WHERE uma.MachineId = m.MachineId AND uma.UserId = @userId
+      )`;
+    }
+
+    const r = await request.query(
+      `SELECT m.MachineId AS id,
+              m.MachineCode AS code,
+              m.MachineName AS name,
+              m.ZoneId AS zoneId,
+              z.ZoneCode AS zoneCode,
+              z.ZoneName AS location,
+              m.CurrentStatus AS machineStatus,
+              dc.CheckStatus AS checkStatus,
+              dc.CheckedBy AS checkedBy,
+              dc.SubmittedAt AS submittedAt
+       FROM dbo.Machines m
+       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+       LEFT JOIN dbo.DailyChecks dc
+         ON dc.MachineId = m.MachineId AND dc.CheckDate = @date
+       WHERE m.ZoneId = @zoneId${whereExtra}
+       ORDER BY m.MachineCode`,
+    );
 
     const machines = r.recordset.map((row) => {
       let workStatus = "todo";
@@ -282,7 +330,9 @@ app.get("/api/zones/:zoneId/machines", async (req, res) => {
         code: row.code,
         name: row.name,
         zoneId: row.zoneId,
+        zoneCode: row.zoneCode,
         location: row.location,
+        machineStatus: row.machineStatus,
         workStatus,
         checkStatus: row.checkStatus,
         checkedBy: row.checkedBy,
@@ -323,6 +373,27 @@ app.post("/api/checks", async (req, res) => {
 
     const pool = await getPool();
     const date = todayIso();
+
+    // Tablet chỉ được check máy trong phạm vi gán
+    if (userId) {
+      const scope = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .input("machineId", sql.Int, machineId)
+        .query(
+          `SELECT 1 AS ok
+           FROM dbo.UserMachineAssignments
+           WHERE UserId = @userId AND MachineId = @machineId`,
+        );
+      const userType = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
+      const type = userType.recordset[0]?.UserType;
+      if (type === "tablet" && !scope.recordset.length) {
+        return res.status(403).json({ error: "Máy không thuộc phạm vi tablet này" });
+      }
+    }
 
     // shift window gate
     const shiftRes = await pool
@@ -412,6 +483,24 @@ app.post("/api/checks", async (req, res) => {
                VALUES (@conversationId, @userId)`,
             );
         }
+        // Admin luôn tham gia phòng chat để Web ↔ Tablet cùng thread
+        const adminRow = await new sql.Request(tx).query(
+          `SELECT TOP 1 UserId FROM dbo.Users WHERE UserType = 'admin' AND IsActive = 1`,
+        );
+        const adminId = adminRow.recordset[0]?.UserId;
+        if (adminId) {
+          await new sql.Request(tx)
+            .input("conversationId", sql.BigInt, conversationId)
+            .input("userId", sql.Int, adminId)
+            .query(
+              `IF NOT EXISTS (
+                 SELECT 1 FROM dbo.ConversationParticipants
+                 WHERE ConversationId = @conversationId AND UserId = @userId
+               )
+               INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
+               VALUES (@conversationId, @userId)`,
+            );
+        }
       } else {
         await new sql.Request(tx)
           .input("machineId", sql.Int, machineId)
@@ -426,6 +515,268 @@ app.post("/api/checks", async (req, res) => {
       await tx.rollback();
       throw e;
     }
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * Tablet chat — cùng Conversations/Messages với Web Manager.
+ * Lọc theo zone (máy thuộc bộ phận) hoặc userId (participant).
+ */
+app.get("/api/tablet/incidents", async (req, res) => {
+  try {
+    const zoneId = Number(req.query.zoneId || 0);
+    const userId = Number(req.query.userId || 0);
+    if (!zoneId && !userId) {
+      return res.status(400).json({ error: "Cần zoneId hoặc userId" });
+    }
+
+    const pool = await getPool();
+    const request = pool.request();
+    const filters = [];
+    if (zoneId) {
+      request.input("zoneId", sql.Int, zoneId);
+      filters.push("m.ZoneId = @zoneId");
+    }
+    if (userId) {
+      request.input("userId", sql.Int, userId);
+      filters.push(
+        `(EXISTS (
+           SELECT 1 FROM dbo.UserMachineAssignments uma
+           WHERE uma.UserId = @userId AND uma.MachineId = m.MachineId
+         )
+         OR dc.EmployeeId = @userId
+         OR EXISTS (
+           SELECT 1 FROM dbo.ConversationParticipants cp
+           WHERE cp.ConversationId = c.ConversationId AND cp.UserId = @userId
+         ))`,
+      );
+    }
+
+    const r = await request.query(
+      `SELECT ti.IncidentId AS incidentId,
+              c.ConversationId AS conversationId,
+              c.IsActive AS isActive,
+              ti.IncidentStatus AS incidentStatus,
+              ti.ErrorDescription AS reason,
+              ti.IncidentImageUrl AS imageUrl,
+              m.MachineId AS machineId,
+              m.MachineCode AS deviceCode,
+              m.MachineName AS deviceName,
+              z.ZoneId AS zoneId,
+              z.ZoneCode AS zoneCode,
+              z.ZoneName AS zoneName,
+              dc.CheckedBy AS checkedBy,
+              dc.CheckDate AS sessionDate,
+              dc.SubmittedAt AS checkedAt,
+              s.ShiftCode AS shiftCode,
+              s.ShiftName AS shiftLabel,
+              lastMsg.MessageText AS lastMessage,
+              lastMsg.CreatedAt AS lastMessageAt,
+              ISNULL(msgCount.Cnt, 0) AS messageCount
+       FROM dbo.TaskIncidents ti
+       INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+       INNER JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
+       LEFT JOIN dbo.Conversations c ON c.IncidentId = ti.IncidentId
+       OUTER APPLY (
+         SELECT TOP 1 msg.MessageText, msg.CreatedAt
+         FROM dbo.Messages msg
+         WHERE msg.ConversationId = c.ConversationId
+         ORDER BY msg.CreatedAt DESC, msg.MessageId DESC
+       ) lastMsg
+       OUTER APPLY (
+         SELECT COUNT(*) AS Cnt FROM dbo.Messages msg2
+         WHERE msg2.ConversationId = c.ConversationId
+       ) msgCount
+       WHERE ${filters.join(" AND ")}
+       ORDER BY
+         CASE WHEN ti.IncidentStatus = 'resolved' THEN 1 ELSE 0 END,
+         ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) DESC`,
+    );
+
+    res.json(
+      r.recordset.map((row) => ({
+        incidentId: String(row.incidentId),
+        conversationId: row.conversationId ? String(row.conversationId) : null,
+        isActive: !!(row.isActive === true || row.isActive === 1),
+        chatLocked:
+          row.incidentStatus === "resolved" ||
+          !(row.isActive === true || row.isActive === 1),
+        incidentStatus: row.incidentStatus,
+        reason: row.reason,
+        imageUrl: row.imageUrl || null,
+        machineId: String(row.machineId),
+        deviceCode: row.deviceCode,
+        deviceName: row.deviceName,
+        zoneId: row.zoneId,
+        zoneCode: row.zoneCode,
+        zoneName: row.zoneName,
+        checkedBy: row.checkedBy,
+        sessionDate: row.sessionDate
+          ? new Date(row.sessionDate).toISOString().slice(0, 10)
+          : null,
+        checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
+        shiftCode: row.shiftCode,
+        shiftLabel: row.shiftLabel,
+        lastMessage: row.lastMessage || null,
+        lastMessageAt: row.lastMessageAt
+          ? new Date(row.lastMessageAt).toISOString()
+          : null,
+        messageCount: row.messageCount || 0,
+      })),
+    );
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Tin nhắn cùng thread với Web Manager */
+app.get("/api/tablet/incidents/:id/messages", async (req, res) => {
+  try {
+    const incidentId = Number(req.params.id);
+    const pool = await getPool();
+    const r = await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `SELECT m.MessageId AS id,
+                m.MessageText AS text,
+                m.MessageType AS messageType,
+                m.SourceLang AS sourceLang,
+                m.CreatedAt AS createdAt,
+                u.UserId AS senderId,
+                u.Username AS senderName,
+                u.UserType AS sender
+         FROM dbo.Messages m
+         INNER JOIN dbo.Conversations c ON c.ConversationId = m.ConversationId
+         INNER JOIN dbo.Users u ON u.UserId = m.SenderId
+         WHERE c.IncidentId = @incidentId
+         ORDER BY m.CreatedAt ASC, m.MessageId ASC`,
+      );
+
+    const ids = r.recordset.map((row) => row.id);
+    /** @type {Record<string, Partial<Record<'vi'|'en'|'ko', string>>>} */
+    const trMap = {};
+    if (ids.length) {
+      const tr = await pool.request().query(
+        `SELECT MessageId, TargetLang, TranslatedText
+         FROM dbo.MessageTranslations
+         WHERE MessageId IN (${ids.map((id) => Number(id)).join(",")})`,
+      );
+      for (const t of tr.recordset) {
+        const key = String(t.MessageId);
+        if (!trMap[key]) trMap[key] = {};
+        trMap[key][t.TargetLang] = t.TranslatedText;
+      }
+    }
+
+    res.json(
+      r.recordset.map((row) => ({
+        id: String(row.id),
+        text: row.text,
+        sourceLang: row.sourceLang || null,
+        sender: row.messageType === "system" ? "system" : row.sender,
+        senderName: row.senderName,
+        createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
+        translations: trMap[String(row.id)] || {},
+      })),
+    );
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
+  try {
+    const incidentId = Number(req.params.id);
+    const text = String(req.body?.text || "").trim();
+    const senderUserId = Number(req.body?.userId || 0);
+    if (!text) return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
+    if (!senderUserId) {
+      return res.status(400).json({ error: "Tablet phải gửi kèm userId" });
+    }
+
+    const pool = await getPool();
+    const user = await pool
+      .request()
+      .input("userId", sql.Int, senderUserId)
+      .query(
+        `SELECT UserId, Username, UserType, IsActive FROM dbo.Users WHERE UserId = @userId`,
+      );
+    const u = user.recordset[0];
+    if (!u || !u.IsActive) return res.status(401).json({ error: "User không hợp lệ" });
+    if (u.UserType !== "tablet") {
+      return res.status(403).json({ error: "Chỉ tài khoản tablet được gửi qua API này" });
+    }
+
+    const conv = await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `SELECT c.ConversationId, c.IsActive, ti.IncidentStatus
+         FROM dbo.Conversations c
+         INNER JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
+         WHERE c.IncidentId = @incidentId`,
+      );
+    const row = conv.recordset[0];
+    if (!row) return res.status(404).json({ error: "Không có phòng chat cho sự cố" });
+    if (!row.IsActive || row.IncidentStatus === "resolved") {
+      return res.status(403).json({ error: "Phòng chat đã khóa" });
+    }
+
+    // Đảm bảo tablet là participant
+    await pool
+      .request()
+      .input("conversationId", sql.BigInt, row.ConversationId)
+      .input("userId", sql.Int, senderUserId)
+      .query(
+        `IF NOT EXISTS (
+           SELECT 1 FROM dbo.ConversationParticipants
+           WHERE ConversationId = @conversationId AND UserId = @userId
+         )
+         INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
+         VALUES (@conversationId, @userId)`,
+      );
+
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, text);
+    const inserted = await pool
+      .request()
+      .input("conversationId", sql.BigInt, row.ConversationId)
+      .input("userId", sql.Int, senderUserId)
+      .input("text", sql.NVarChar(sql.MAX), text)
+      .input("sourceLang", sql.VarChar(5), sourceLang)
+      .query(
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang
+         VALUES (@conversationId, @userId, @text, 'text', @sourceLang, GETDATE())`,
+      );
+
+    const msg = inserted.recordset[0];
+    // Mark processing when tablet/admin starts chatting
+    await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `UPDATE dbo.TaskIncidents
+         SET IncidentStatus = 'processing'
+         WHERE IncidentId = @incidentId AND IncidentStatus = 'pending'`,
+      );
+
+    res.status(201).json({
+      id: String(msg.MessageId),
+      text,
+      sourceLang: msg.SourceLang || sourceLang,
+      sender: "tablet",
+      senderName: u.Username,
+      createdAt: new Date(msg.CreatedAt).toISOString(),
+      translations: {},
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -484,7 +835,168 @@ app.get("/api/manager/kpis", async (_req, res) => {
   }
 });
 
-/** Bao cao thiet bi theo ngay (?date=YYYY-MM-DD). Mac dinh = hom nay. */
+function parseShiftFilter(raw) {
+  const s = String(raw || "")
+    .trim()
+    .toUpperCase();
+  if (s === "DAY" || s === "NIGHT") return s;
+  return null;
+}
+
+function eachDateIso(from, to) {
+  const out = [];
+  const [fy, fm, fd] = from.split("-").map(Number);
+  const [ty, tm, td] = to.split("-").map(Number);
+  let cur = new Date(fy, fm - 1, fd);
+  const end = new Date(ty, tm - 1, td);
+  while (cur <= end) {
+    const y = cur.getFullYear();
+    const m = String(cur.getMonth() + 1).padStart(2, "0");
+    const d = String(cur.getDate()).padStart(2, "0");
+    out.push(`${y}-${m}-${d}`);
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
+/**
+ * Báo cáo thiết bị theo 1 ngày (+ optional lọc ca DAY/NIGHT).
+ * @param {import('mssql').ConnectionPool} pool
+ * @param {object[]} shifts
+ * @param {string} date YYYY-MM-DD
+ * @param {string|null} shiftCodeFilter DAY|NIGHT|null
+ */
+async function buildDayReport(pool, shifts, date, shiftCodeFilter) {
+  const today = todayIso();
+  const isToday = date === today;
+  const filterShift = shiftCodeFilter
+    ? shifts.find((s) => s.ShiftCode === shiftCodeFilter)
+    : null;
+
+  const req = pool.request().input("date", sql.Date, date);
+  let shiftJoin = `
+         LEFT JOIN dbo.DailyChecks dc
+           ON dc.MachineId = m.MachineId
+          AND dc.CheckDate = @date`;
+  if (filterShift) {
+    req.input("shiftId", sql.Int, filterShift.ShiftId);
+    shiftJoin = `
+         LEFT JOIN dbo.DailyChecks dc
+           ON dc.MachineId = m.MachineId
+          AND dc.CheckDate = @date
+          AND dc.ShiftId = @shiftId`;
+  }
+
+  const r = await req.query(
+    `SELECT
+        m.MachineId AS machineId,
+        m.MachineCode AS deviceCode,
+        m.MachineName AS deviceName,
+        m.CurrentStatus AS machineStatus,
+        z.ZoneId AS zoneId,
+        z.ZoneCode AS zoneCode,
+        z.ZoneName AS zoneName,
+        dc.CheckId AS checkId,
+        dc.CheckStatus AS checkStatus,
+        dc.CheckedBy AS checkedBy,
+        dc.SubmittedAt AS checkedAt,
+        dc.ShiftId AS checkShiftId,
+        s.ShiftCode AS checkShiftCode,
+        s.ShiftName AS checkShiftLabel,
+        s.FormDeadlineTime AS checkDeadline,
+        ti.IncidentId AS incidentId,
+        ti.IncidentStatus AS incidentStatus,
+        ti.ErrorDescription AS reason
+     FROM dbo.Machines m
+     INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+     ${shiftJoin}
+     LEFT JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
+     LEFT JOIN dbo.TaskIncidents ti ON ti.CheckId = dc.CheckId
+     ORDER BY
+       CASE
+         WHEN dc.CheckId IS NULL THEN 0
+         WHEN dc.CheckStatus = 'MISSING' THEN 1
+         WHEN dc.CheckStatus = 'NG' THEN 2
+         ELSE 3
+       END,
+       z.ZoneCode, m.MachineCode`,
+  );
+
+  const liveShift = pickShift(shifts);
+  const preferredShift = filterShift || liveShift;
+  const canSubmit = isToday && preferredShift ? inSubmitWindow(preferredShift) : false;
+
+  const rows = r.recordset.map((row) => {
+    let reportStatus = "unchecked";
+    if (!row.checkStatus) {
+      // Lọc ca: quá khứ / form đã khóa → coi như thiếu; hôm nay còn mở form → unchecked
+      if (shiftCodeFilter) {
+        reportStatus = isToday && canSubmit ? "unchecked" : "missing";
+      } else {
+        reportStatus = "unchecked";
+      }
+    } else if (row.checkStatus === "MISSING") reportStatus = "missing";
+    else if (row.checkStatus === "NG") reportStatus = "ng";
+    else if (row.checkStatus === "OK") reportStatus = "ok";
+
+    return {
+      machineId: row.machineId,
+      deviceCode: row.deviceCode,
+      deviceName: row.deviceName,
+      machineStatus: row.machineStatus,
+      zoneId: row.zoneId,
+      zoneCode: row.zoneCode,
+      zoneName: row.zoneName,
+      checkId: row.checkId ? String(row.checkId) : null,
+      checkStatus: row.checkStatus || null,
+      reportStatus,
+      checkedBy: row.checkedBy || null,
+      checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
+      incidentId: row.incidentId ? String(row.incidentId) : null,
+      incidentStatus: row.incidentStatus || null,
+      reason: row.reason ? String(row.reason) : null,
+      _shiftId: row.checkShiftId,
+      _shiftCode: row.checkShiftCode,
+      _shiftLabel: row.checkShiftLabel,
+      _deadline: row.checkDeadline,
+    };
+  });
+
+  const withShift = rows.find((x) => x._shiftId);
+  const shiftMeta = filterShift
+    ? filterShift
+    : withShift
+      ? {
+          ShiftId: withShift._shiftId,
+          ShiftCode: withShift._shiftCode,
+          ShiftName: withShift._shiftLabel,
+          FormDeadlineTime: withShift._deadline,
+        }
+      : liveShift;
+
+  const machines = rows.map(
+    ({ _shiftId, _shiftCode, _shiftLabel, _deadline, ...rest }) => rest,
+  );
+
+  const summary = {
+    total: machines.length,
+    unchecked: machines.filter((x) => x.reportStatus === "unchecked").length,
+    missing: machines.filter((x) => x.reportStatus === "missing").length,
+    ng: machines.filter((x) => x.reportStatus === "ng").length,
+    ok: machines.filter((x) => x.reportStatus === "ok").length,
+    formOpen: canSubmit,
+    sessionDate: date,
+    shiftId: shiftMeta?.ShiftId || null,
+    shiftCode: shiftMeta?.ShiftCode || filterShift?.ShiftCode || null,
+    shiftLabel: shiftMeta?.ShiftName || filterShift?.ShiftName || null,
+    formDeadlineTime: timeToHm(shiftMeta?.FormDeadlineTime || filterShift?.FormDeadlineTime),
+    isToday,
+  };
+
+  return { summary, machines };
+}
+
+/** Bao cao thiet bi theo ngay (?date=YYYY-MM-DD&shift=DAY|NIGHT). Mac dinh = hom nay. */
 app.get("/api/manager/report-machines", async (req, res) => {
   try {
     const pool = await getPool();
@@ -498,112 +1010,120 @@ app.get("/api/manager/report-machines", async (req, res) => {
     const today = todayIso();
     const dateRaw = String(req.query.date || "").trim().slice(0, 10);
     const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) ? dateRaw : today;
-    const isToday = date === today;
+    const shiftCodeFilter = parseShiftFilter(req.query.shift);
 
-    // Join theo ngay (moi may 1 phieu/ngay). Khong loc ShiftId de xem dung ca da luu.
-    const r = await pool
-      .request()
-      .input("date", sql.Date, date)
-      .query(
-        `SELECT
-            m.MachineId AS machineId,
-            m.MachineCode AS deviceCode,
-            m.MachineName AS deviceName,
-            m.CurrentStatus AS machineStatus,
-            z.ZoneId AS zoneId,
-            z.ZoneCode AS zoneCode,
-            z.ZoneName AS zoneName,
-            dc.CheckId AS checkId,
-            dc.CheckStatus AS checkStatus,
-            dc.CheckedBy AS checkedBy,
-            dc.SubmittedAt AS checkedAt,
-            dc.ShiftId AS checkShiftId,
-            s.ShiftCode AS checkShiftCode,
-            s.ShiftName AS checkShiftLabel,
-            s.FormDeadlineTime AS checkDeadline,
-            ti.IncidentId AS incidentId,
-            ti.IncidentStatus AS incidentStatus,
-            ti.ErrorDescription AS reason
-         FROM dbo.Machines m
-         INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
-         LEFT JOIN dbo.DailyChecks dc
-           ON dc.MachineId = m.MachineId
-          AND dc.CheckDate = @date
-         LEFT JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
-         LEFT JOIN dbo.TaskIncidents ti ON ti.CheckId = dc.CheckId
-         ORDER BY
-           CASE
-             WHEN dc.CheckId IS NULL THEN 0
-             WHEN dc.CheckStatus = 'MISSING' THEN 1
-             WHEN dc.CheckStatus = 'NG' THEN 2
-             ELSE 3
-           END,
-           z.ZoneCode, m.MachineCode`,
-      );
+    const report = await buildDayReport(pool, shifts.recordset, date, shiftCodeFilter);
+    res.json(report);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    const rows = r.recordset.map((row) => {
-      let reportStatus = "unchecked";
-      if (!row.checkStatus) reportStatus = "unchecked";
-      else if (row.checkStatus === "MISSING") reportStatus = "missing";
-      else if (row.checkStatus === "NG") reportStatus = "ng";
-      else if (row.checkStatus === "OK") reportStatus = "ok";
+/** Báo cáo khoảng ngày (?from=&to=&shift=DAY|NIGHT) — tổng hợp + từng ngày (pad đủ máy). */
+app.get("/api/manager/report-range", async (req, res) => {
+  try {
+    const pool = await getPool();
+    const shifts = await pool.request().query(
+      `SELECT ShiftId, ShiftCode, ShiftName, FormOpenTime, FormDeadlineTime FROM dbo.Shifts`,
+    );
+    if (!shifts.recordset.length) {
+      return res.status(404).json({ error: "Chưa có ca trong DB" });
+    }
 
-      return {
-        machineId: row.machineId,
-        deviceCode: row.deviceCode,
-        deviceName: row.deviceName,
-        machineStatus: row.machineStatus,
-        zoneId: row.zoneId,
-        zoneCode: row.zoneCode,
-        zoneName: row.zoneName,
-        checkId: row.checkId ? String(row.checkId) : null,
-        checkStatus: row.checkStatus || null,
-        reportStatus,
-        checkedBy: row.checkedBy || null,
-        checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
-        incidentId: row.incidentId ? String(row.incidentId) : null,
-        incidentStatus: row.incidentStatus || null,
-        reason: row.reason ? String(row.reason) : null,
-        _shiftId: row.checkShiftId,
-        _shiftCode: row.checkShiftCode,
-        _shiftLabel: row.checkShiftLabel,
-        _deadline: row.checkDeadline,
-      };
-    });
+    const today = todayIso();
+    const fromRaw = String(req.query.from || today).trim().slice(0, 10);
+    const toRaw = String(req.query.to || today).trim().slice(0, 10);
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? fromRaw : today;
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? toRaw : today;
+    if (from > to) {
+      return res.status(400).json({ error: "from phải ≤ to" });
+    }
+    const dates = eachDateIso(from, to);
+    if (dates.length > 366) {
+      return res.status(400).json({ error: "Khoảng ngày tối đa 366 ngày" });
+    }
 
-    const withShift = rows.find((x) => x._shiftId);
-    const liveShift = pickShift(shifts.recordset);
-    const shiftMeta = withShift
-      ? {
-          ShiftId: withShift._shiftId,
-          ShiftCode: withShift._shiftCode,
-          ShiftName: withShift._shiftLabel,
-          FormDeadlineTime: withShift._deadline,
+    const shiftCodeFilter = parseShiftFilter(req.query.shift);
+    const filterShift = shiftCodeFilter
+      ? shifts.recordset.find((s) => s.ShiftCode === shiftCodeFilter)
+      : null;
+
+    const days = [];
+    for (const date of dates) {
+      days.push(await buildDayReport(pool, shifts.recordset, date, shiftCodeFilter));
+    }
+
+    const byDay = days.map((d) => ({
+      date: d.summary.sessionDate,
+      ok: d.summary.ok,
+      ng: d.summary.ng,
+      missing: d.summary.missing,
+      unchecked: d.summary.unchecked,
+      shiftCode: d.summary.shiftCode,
+    }));
+
+    const zoneMap = new Map();
+    for (const day of days) {
+      for (const m of day.machines) {
+        const key = m.zoneCode || String(m.zoneId);
+        let z = zoneMap.get(key);
+        if (!z) {
+          z = {
+            zoneCode: m.zoneCode,
+            zoneName: m.zoneName,
+            ok: 0,
+            ng: 0,
+            missing: 0,
+            unchecked: 0,
+            total: 0,
+          };
+          zoneMap.set(key, z);
         }
-      : liveShift;
-
-    const canSubmit = isToday && shiftMeta ? inSubmitWindow(shiftMeta) : false;
-
-    const machines = rows.map(
-      ({ _shiftId, _shiftCode, _shiftLabel, _deadline, ...rest }) => rest,
+        z.total += 1;
+        if (m.reportStatus === "ok") z.ok += 1;
+        else if (m.reportStatus === "ng") z.ng += 1;
+        else if (m.reportStatus === "missing") z.missing += 1;
+        else z.unchecked += 1;
+      }
+    }
+    const byZone = [...zoneMap.values()].sort((a, b) =>
+      String(a.zoneCode).localeCompare(String(b.zoneCode)),
     );
 
-    const summary = {
-      total: machines.length,
-      unchecked: machines.filter((x) => x.reportStatus === "unchecked").length,
-      missing: machines.filter((x) => x.reportStatus === "missing").length,
-      ng: machines.filter((x) => x.reportStatus === "ng").length,
-      ok: machines.filter((x) => x.reportStatus === "ok").length,
-      formOpen: canSubmit,
-      sessionDate: date,
-      shiftId: shiftMeta?.ShiftId || null,
-      shiftCode: shiftMeta?.ShiftCode || null,
-      shiftLabel: shiftMeta?.ShiftName || null,
-      formDeadlineTime: timeToHm(shiftMeta?.FormDeadlineTime),
-      isToday,
-    };
+    let ok = 0;
+    let ng = 0;
+    let missing = 0;
+    let unchecked = 0;
+    for (const d of byDay) {
+      ok += d.ok;
+      ng += d.ng;
+      missing += d.missing;
+      unchecked += d.unchecked;
+    }
+    const total = ok + ng + missing + unchecked;
+    const checked = ok + ng;
+    const compliance = total === 0 ? 0 : Math.round((checked / total) * 1000) / 10;
 
-    res.json({ summary, machines });
+    res.json({
+      summary: {
+        from,
+        to,
+        shift: shiftCodeFilter,
+        shiftCode: filterShift?.ShiftCode || shiftCodeFilter,
+        shiftLabel: filterShift?.ShiftName || null,
+        ok,
+        ng,
+        missing,
+        unchecked,
+        total,
+        compliance,
+        dayCount: days.length,
+      },
+      byDay,
+      byZone,
+      days,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -683,7 +1203,7 @@ app.get("/api/manager/conversations", async (_req, res) => {
           z.ZoneCode AS zoneCode,
           z.ZoneName AS zoneName,
           dc.CheckedBy AS checkedBy,
-          tablet.Username AS tabletUsername,
+          COALESCE(tablet.Username, emp.Username) AS tabletUsername,
           lastMsg.MessageText AS lastMessage,
           lastMsg.CreatedAt AS lastMessageAt,
           ISNULL(msgCount.Cnt, 0) AS messageCount
@@ -700,6 +1220,11 @@ app.get("/api/manager/conversations", async (_req, res) => {
          ORDER BY cp.ParticipationId
        ) tablet
        OUTER APPLY (
+         SELECT TOP 1 u2.Username
+         FROM dbo.Users u2
+         WHERE u2.UserId = dc.EmployeeId AND u2.UserType = 'tablet' AND u2.IsActive = 1
+       ) emp
+       OUTER APPLY (
          SELECT TOP 1 msg.MessageText, msg.CreatedAt
          FROM dbo.Messages msg
          WHERE msg.ConversationId = c.ConversationId
@@ -714,29 +1239,29 @@ app.get("/api/manager/conversations", async (_req, res) => {
     );
 
     res.json(
-      r.recordset.map((row) => ({
-        conversationId: String(row.conversationId),
-        incidentId: String(row.incidentId),
-        isActive: !!(row.isActive === true || row.isActive === 1),
-        incidentStatus: row.incidentStatus,
-        reason: row.reason,
-        deviceCode: row.deviceCode,
-        deviceName: row.deviceName,
-        zoneCode: row.zoneCode,
-        zoneName: row.zoneName,
-        checkedBy: row.checkedBy,
-        tabletUsername: row.tabletUsername || null,
-        displayName:
-          row.tabletUsername ||
-          row.checkedBy ||
-          row.deviceCode ||
-          "tablet",
-        lastMessage: row.lastMessage || null,
-        lastMessageAt: row.lastMessageAt
-          ? new Date(row.lastMessageAt).toISOString()
-          : null,
-        messageCount: row.messageCount || 0,
-      })),
+      r.recordset.map((row) => {
+        const tabletUsername = row.tabletUsername || null;
+        return {
+          conversationId: String(row.conversationId),
+          incidentId: String(row.incidentId),
+          isActive: !!(row.isActive === true || row.isActive === 1),
+          incidentStatus: row.incidentStatus,
+          reason: row.reason,
+          deviceCode: row.deviceCode,
+          deviceName: row.deviceName,
+          zoneCode: row.zoneCode,
+          zoneName: row.zoneName,
+          checkedBy: row.checkedBy,
+          tabletUsername,
+          // Chỉ Users.Username — không dùng CheckedBy (họ tên người kiểm ≠ tài khoản tablet)
+          displayName: tabletUsername || "tablet",
+          lastMessage: row.lastMessage || null,
+          lastMessageAt: row.lastMessageAt
+            ? new Date(row.lastMessageAt).toISOString()
+            : null,
+          messageCount: row.messageCount || 0,
+        };
+      }),
     );
   } catch (err) {
     console.error(err);
@@ -755,6 +1280,7 @@ app.get("/api/manager/incidents/:id/messages", async (req, res) => {
         `SELECT m.MessageId AS id,
                 m.MessageText AS text,
                 m.MessageType AS messageType,
+                m.SourceLang AS sourceLang,
                 m.CreatedAt AS createdAt,
                 u.UserId AS senderId,
                 u.Username AS senderName,
@@ -786,6 +1312,7 @@ app.get("/api/manager/incidents/:id/messages", async (req, res) => {
       r.recordset.map((row) => ({
         id: String(row.id),
         text: row.text,
+        sourceLang: row.sourceLang || null,
         sender: row.messageType === "system" ? "system" : row.sender,
         senderName: row.senderName,
         createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
@@ -830,15 +1357,17 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     }
     if (!userId) return res.status(400).json({ error: "Thiếu userId người gửi" });
 
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, text);
     const inserted = await pool
       .request()
       .input("conversationId", sql.BigInt, row.ConversationId)
       .input("userId", sql.Int, userId)
       .input("text", sql.NVarChar(sql.MAX), text)
+      .input("sourceLang", sql.VarChar(5), sourceLang)
       .query(
-        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, CreatedAt)
-         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt
-         VALUES (@conversationId, @userId, @text, 'text', GETDATE())`,
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang
+         VALUES (@conversationId, @userId, @text, 'text', @sourceLang, GETDATE())`,
       );
 
     const msg = inserted.recordset[0];
@@ -847,12 +1376,23 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       .input("userId", sql.Int, userId)
       .query(`SELECT Username, UserType FROM dbo.Users WHERE UserId = @userId`);
 
+    await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `UPDATE dbo.TaskIncidents
+         SET IncidentStatus = 'processing'
+         WHERE IncidentId = @incidentId AND IncidentStatus = 'pending'`,
+      );
+
     res.status(201).json({
       id: String(msg.MessageId),
       text,
+      sourceLang: msg.SourceLang || sourceLang,
       sender: user.recordset[0]?.UserType || "admin",
       senderName: user.recordset[0]?.Username || "admin",
       createdAt: new Date(msg.CreatedAt).toISOString(),
+      translations: {},
     });
   } catch (err) {
     console.error(err);
@@ -876,7 +1416,7 @@ app.post("/api/manager/messages/:messageId/translate", async (req, res) => {
       .request()
       .input("messageId", sql.BigInt, messageId)
       .query(
-        `SELECT MessageId, MessageText FROM dbo.Messages WHERE MessageId = @messageId`,
+        `SELECT MessageId, MessageText, SourceLang FROM dbo.Messages WHERE MessageId = @messageId`,
       );
     const row = msg.recordset[0];
     if (!row) return res.status(404).json({ error: "Không tìm thấy tin nhắn" });
@@ -890,9 +1430,10 @@ app.post("/api/manager/messages/:messageId/translate", async (req, res) => {
          WHERE MessageId = @messageId AND TargetLang = @lang`,
       );
 
+    const sourceLang = resolveSourceLang(row.SourceLang, row.MessageText);
     let translatedText = cached.recordset[0]?.TranslatedText || null;
     if (!translatedText) {
-      translatedText = await translateMessageText(row.MessageText, targetLang);
+      translatedText = await translateMessageText(row.MessageText, targetLang, sourceLang);
       await pool
         .request()
         .input("messageId", sql.BigInt, messageId)
@@ -911,13 +1452,14 @@ app.post("/api/manager/messages/:messageId/translate", async (req, res) => {
         `SELECT TargetLang, TranslatedText FROM dbo.MessageTranslations WHERE MessageId = @messageId`,
       );
     /** @type {Partial<Record<'vi'|'en'|'ko', string>>} */
-    const translations = { vi: row.MessageText };
+    const translations = { [sourceLang]: row.MessageText };
     for (const t of all.recordset) translations[t.TargetLang] = t.TranslatedText;
     translations[targetLang] = translatedText;
 
     res.json({
       messageId: String(messageId),
       targetLang,
+      sourceLang,
       translatedText,
       text: row.MessageText,
       translations,
@@ -980,10 +1522,10 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
             .input("conversationId", sql.BigInt, row.ConversationId)
             .input("userId", sql.Int, adminId)
             .query(
-              `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, CreatedAt)
+              `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
                VALUES (@conversationId, @userId,
                  N'Quản lý đã xác nhận SỬA XONG. Phòng chat đã khóa.',
-                 'system', GETDATE())`,
+                 'system', 'vi', GETDATE())`,
             );
         }
       }
@@ -1215,9 +1757,12 @@ app.post("/api/checks/finalize-shift", async (req, res) => {
   }
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+attachTypingSocket(httpServer);
+
+httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`SmartFactory API http://0.0.0.0:${PORT}`);
   console.log(`DB ${dbLabel()}`);
+  console.log("Socket.IO typing ready");
   // Auto-flush unchecked machines to MISSING after form deadline
   void runDeadlineFinalizeJob();
   setInterval(() => void runDeadlineFinalizeJob(), 30_000);
@@ -1227,11 +1772,39 @@ function dbLabel() {
   return `${process.env.DB_SERVER || "localhost"}/${process.env.DB_DATABASE || "SmartFactoryDB"}`;
 }
 
-/** Dich demo (cache MessageTranslations) — glossary + MyMemory cho tin soan moi */
+/** Dich demo (cache MessageTranslations) — glossary + MyMemory 2 chieu vi/en/ko */
+function detectMessageLang(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "vi";
+  if (/[\uac00-\ud7af]/.test(raw)) return "ko";
+  if (/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(raw)) {
+    return "vi";
+  }
+  if (/[a-zA-Z]{3,}/.test(raw) && !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(raw)) {
+    return "en";
+  }
+  return "vi";
+}
+
+/** Ưu tiên script thật của câu; claimed (UI locale) chỉ dùng khi không xung đột */
+function resolveSourceLang(value, text) {
+  const detected = detectMessageLang(text);
+  const claimed = String(value || "").toLowerCase().trim();
+  const valid = claimed === "vi" || claimed === "en" || claimed === "ko";
+
+  // Tín hiệu mạnh từ nội dung luôn thắng locale UI
+  if (detected === "ko") return "ko";
+  if (detected === "vi") return "vi";
+  // Latin không dấu: nếu client gắn vi (locale UI) → tin detect en
+  if (detected === "en" && (!valid || claimed === "vi")) return "en";
+  if (valid && claimed === detected) return claimed;
+  if (valid && claimed !== "vi") return claimed;
+  return detected;
+}
+
 function mockTranslate(text, targetLang) {
   const raw = String(text || "").trim();
   if (!raw) return raw;
-  if (targetLang === "vi") return raw;
 
   const glossary = [
     {
@@ -1276,11 +1849,12 @@ function mockTranslate(text, targetLang) {
 
   if (targetLang === "en") return `[EN] ${raw}`;
   if (targetLang === "ko") return `[KO] ${raw}`;
+  if (targetLang === "vi") return `[VI] ${raw}`;
   return raw;
 }
 
-async function translateViaMyMemory(text, targetLang) {
-  const pair = `vi|${targetLang}`;
+async function translateViaMyMemory(text, sourceLang, targetLang) {
+  const pair = `${sourceLang}|${targetLang}`;
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${pair}`;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
@@ -1298,23 +1872,30 @@ async function translateViaMyMemory(text, targetLang) {
   }
 }
 
-async function translateMessageText(text, targetLang) {
+async function translateMessageText(text, targetLang, knownSourceLang) {
   const raw = String(text || "").trim();
   if (!raw) return raw;
-  if (targetLang === "vi") return raw;
+
+  let sourceLang = resolveSourceLang(knownSourceLang, raw);
+  if (sourceLang === targetLang) {
+    const detected = detectMessageLang(raw);
+    if (detected === targetLang) return raw;
+    sourceLang = detected;
+  }
 
   const fromGlossary = mockTranslate(raw, targetLang);
-  // Neu glossary cho ket qua "that" (khong phai prefix [EN]/[KO]) thi dung luon
+  // Neu glossary cho ket qua "that" (khong phai prefix [EN]/[KO]/[VI]) thi dung luon
   if (
     fromGlossary &&
     fromGlossary !== raw &&
     !fromGlossary.startsWith("[EN] ") &&
-    !fromGlossary.startsWith("[KO] ")
+    !fromGlossary.startsWith("[KO] ") &&
+    !fromGlossary.startsWith("[VI] ")
   ) {
     return fromGlossary;
   }
 
-  const online = await translateViaMyMemory(raw, targetLang);
+  const online = await translateViaMyMemory(raw, sourceLang, targetLang);
   if (online) return online;
 
   return fromGlossary || raw;

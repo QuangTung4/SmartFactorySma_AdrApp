@@ -12,8 +12,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.smartfactory.tablet.data.DeviceWorkStatus
 import com.smartfactory.tablet.screens.ChecklistScreen
 import com.smartfactory.tablet.screens.DashboardScreen
+import com.smartfactory.tablet.screens.IncidentChatScreen
+import com.smartfactory.tablet.screens.IncidentListScreen
 import com.smartfactory.tablet.screens.LoginScreen
 import com.smartfactory.tablet.screens.ZoneSelectScreen
 import com.smartfactory.tablet.session.AppViewModel
@@ -22,9 +25,12 @@ object Routes {
     const val Login = "login"
     const val Zones = "zones"
     const val Dashboard = "dashboard"
+    const val Incidents = "incidents"
     const val Checklist = "checklist/{deviceId}"
+    const val Chat = "chat/{incidentId}"
 
     fun checklist(deviceId: String) = "checklist/$deviceId"
+    fun chat(incidentId: String) = "chat/$incidentId"
 }
 
 @Composable
@@ -38,6 +44,13 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
         toastMessage?.let {
             Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
             viewModel.consumeToast()
+        }
+    }
+
+    fun logoutToLogin() {
+        viewModel.logout()
+        navController.navigate(Routes.Login) {
+            popUpTo(0) { inclusive = true }
         }
     }
 
@@ -72,12 +85,7 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                         if (ok) navController.navigate(Routes.Dashboard)
                     }
                 },
-                onLogout = {
-                    viewModel.logout()
-                    navController.navigate(Routes.Login) {
-                        popUpTo(0) { inclusive = true }
-                    }
-                },
+                onLogout = ::logoutToLogin,
             )
         }
 
@@ -86,23 +94,57 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                 session = session,
                 viewModel = viewModel,
                 onBack = { navController.popBackStack() },
-                onLogout = {
-                    viewModel.logout()
-                    navController.navigate(Routes.Login) {
-                        popUpTo(0) { inclusive = true }
+                onLogout = ::logoutToLogin,
+                onOpenDevice = { id -> navController.navigate(Routes.checklist(id)) },
+                onOpenIncidents = { navController.navigate(Routes.Incidents) },
+                onOpenChatForDevice = { deviceId ->
+                    viewModel.refreshIncidents {
+                        val hit = viewModel.session.value.incidents
+                            .firstOrNull { it.machineId == deviceId && it.incidentStatus != "resolved" }
+                            ?: viewModel.session.value.incidents.firstOrNull { it.machineId == deviceId }
+                        if (hit != null) {
+                            navController.navigate(Routes.chat(hit.incidentId))
+                        } else {
+                            viewModel.showToast("Chưa có phòng chat cho thiết bị này")
+                        }
                     }
                 },
-                onOpenDevice = { id -> navController.navigate(Routes.checklist(id)) },
                 onQrMock = {
-                    val target = session.devices.find { it.code == "BANG-TAI-03" }
-                        ?: session.devices.firstOrNull()
+                    val target = session.devices.firstOrNull {
+                        val st = viewModel.deviceState(it.id)
+                        st.status == DeviceWorkStatus.Todo || st.status == DeviceWorkStatus.Draft
+                    } ?: session.devices.firstOrNull()
                     if (target != null) {
-                        viewModel.showToast("Đã quét: ${target.code}")
+                        viewModel.showToast("Đã quét: ${target.code} · ${target.name}")
                         navController.navigate(Routes.checklist(target.id))
                     } else {
-                        viewModel.showToast("Không có máy trong zone")
+                        viewModel.showToast("Không có thiết bị trong bộ phận")
                     }
                 },
+            )
+        }
+
+        composable(Routes.Incidents) {
+            IncidentListScreen(
+                session = session,
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onLogout = ::logoutToLogin,
+                onOpenChat = { id -> navController.navigate(Routes.chat(id)) },
+            )
+        }
+
+        composable(
+            route = Routes.Chat,
+            arguments = listOf(navArgument("incidentId") { type = NavType.StringType }),
+        ) { entry ->
+            val incidentId = entry.arguments?.getString("incidentId") ?: return@composable
+            IncidentChatScreen(
+                incidentId = incidentId,
+                session = session,
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onLogout = ::logoutToLogin,
             )
         }
 
@@ -116,14 +158,17 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                 session = session,
                 viewModel = viewModel,
                 onBack = { navController.popBackStack() },
-                onLogout = {
-                    viewModel.logout()
-                    navController.navigate(Routes.Login) {
-                        popUpTo(0) { inclusive = true }
+                onLogout = ::logoutToLogin,
+                onSubmitted = { incidentId ->
+                    if (incidentId != null) {
+                        viewModel.refreshIncidents {
+                            navController.navigate(Routes.chat(incidentId)) {
+                                popUpTo(Routes.Dashboard) { inclusive = false }
+                            }
+                        }
+                    } else {
+                        navController.popBackStack(Routes.Dashboard, inclusive = false)
                     }
-                },
-                onSubmitted = {
-                    navController.popBackStack(Routes.Dashboard, inclusive = false)
                 },
             )
         }

@@ -30,6 +30,11 @@ data class Device(
     val location: String,
     val zoneId: String,
     val workStatus: DeviceWorkStatus = DeviceWorkStatus.Todo,
+    /** Raw DailyChecks.CheckStatus from API: OK / NG / MISSING / null. */
+    val checkStatus: String? = null,
+    val checkedBy: String? = null,
+    /** Machines.CurrentStatus: normal / error / maintenance. */
+    val machineStatus: String? = null,
     val lastCheck: String? = null,
 )
 
@@ -57,6 +62,7 @@ data class AnswerState(
 
 data class DeviceSessionState(
     val status: DeviceWorkStatus = DeviceWorkStatus.Todo,
+    val checkStatus: String? = null,
     val answers: Map<String, AnswerState> = emptyMap(),
     val generalNote: String = "",
     val checkedBy: String = "",
@@ -78,12 +84,73 @@ data class AppSession(
     val user: AuthUser? = null,
     val selectedZoneId: String? = null,
     val selectedZoneName: String? = null,
+    val selectedZoneCode: String? = null,
     val zones: List<Zone> = emptyList(),
     val devices: List<Device> = emptyList(),
     val deviceStates: Map<String, DeviceSessionState> = emptyMap(),
+    val incidents: List<IncidentSummary> = emptyList(),
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val activeIncidentId: String? = null,
+    /** UI locale for compose/send SourceLang — vi|en|ko (mirrors Web useLocale). */
+    val uiLocale: String = "vi",
     val canSubmit: Boolean = true,
     val shiftId: Int? = null,
+    val shiftCode: String = "",
     val shiftLabel: String = "Ca sáng",
     val sessionDate: String = "",
+    val formOpenTime: String = "",
+    val formDeadlineTime: String = "",
     val loading: Boolean = false,
+)
+
+data class IncidentSummary(
+    val incidentId: String,
+    val conversationId: String?,
+    val isActive: Boolean,
+    val chatLocked: Boolean,
+    val incidentStatus: String,
+    val reason: String?,
+    val machineId: String,
+    val deviceCode: String,
+    val deviceName: String,
+    val zoneCode: String?,
+    val zoneName: String?,
+    val checkedBy: String?,
+    val sessionDate: String?,
+    val shiftLabel: String?,
+    val lastMessage: String?,
+    val lastMessageAt: String?,
+    val messageCount: Int,
+)
+
+data class ChatMessage(
+    val id: String,
+    val text: String,
+    /** admin | tablet | system */
+    val sender: String,
+    val senderName: String,
+    val createdAt: String?,
+    /** Language at compose time (vi|en|ko) — Messages.SourceLang */
+    val sourceLang: String? = null,
+    /** Cached translations from MessageTranslations (vi/en/ko) — same as Web. */
+    val translations: Map<String, String> = emptyMap(),
+)
+
+/** Peer typing indicator from Socket.IO (same contract as Web). */
+data class PeerTyping(
+    val userId: Int?,
+    val username: String,
+    val userType: String,
+)
+
+enum class ChatLang(val code: String, val label: String) {
+    Vi("vi", "Tiếng Việt"),
+    En("en", "English"),
+    Ko("ko", "한국어"),
+}
+
+data class SubmitCheckResult(
+    val checkId: Long?,
+    val incidentId: String?,
+    val status: String,
 )

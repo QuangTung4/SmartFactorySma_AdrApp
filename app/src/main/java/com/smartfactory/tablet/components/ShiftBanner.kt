@@ -31,8 +31,15 @@ fun ShiftBanner(
     shiftLabel: String,
     sessionDate: String,
     canSubmit: Boolean,
+    formOpenTime: String = "",
+    formDeadlineTime: String = "",
 ) {
     val shape = RoundedCornerShape(14.dp)
+    val windowText = when {
+        formOpenTime.isNotBlank() && formDeadlineTime.isNotBlank() ->
+            "Cửa sổ gửi: $formOpenTime–$formDeadlineTime"
+        else -> null
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -51,8 +58,13 @@ fun ShiftBanner(
                 color = OnSurface,
             )
             Text(
-                if (canSubmit) "Trong cửa sổ gửi — có thể submit checklist"
-                else "Ngoài cửa sổ gửi — form khóa",
+                if (canSubmit) {
+                    listOfNotNull("Trong cửa sổ gửi — có thể nộp checklist", windowText)
+                        .joinToString(" · ")
+                } else {
+                    listOfNotNull("Ngoài cửa sổ gửi — form khóa", windowText)
+                        .joinToString(" · ")
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = Muted,
             )

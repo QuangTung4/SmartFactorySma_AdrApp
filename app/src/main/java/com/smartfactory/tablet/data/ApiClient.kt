@@ -55,18 +55,20 @@ object ApiClient {
             else -> UserType.Tablet
         }
         val zoneId = obj.opt("zoneId").let { if (it == JSONObject.NULL || it == null) null else it.toString() }
+        val zoneCode = obj.optString("zoneCode").ifBlank { null }
         return AuthUser(
             userId = obj.getInt("userId"),
             username = obj.getString("username"),
             userType = type,
             zoneId = zoneId,
-            zoneName = obj.optString("zoneName").ifBlank { null },
-            zoneCode = obj.optString("zoneCode").ifBlank { null },
+            zoneName = ContentLabels.zone(zoneCode, obj.optString("zoneName").ifBlank { null }),
+            zoneCode = zoneCode,
         )
     }
 
-    fun fetchZones(): List<Zone> {
-        val req = Request.Builder().url(url("api/zones")).get().build()
+    fun fetchZones(userId: Int? = null): List<Zone> {
+        val q = if (userId != null) "?userId=$userId" else ""
+        val req = Request.Builder().url(url("api/zones$q")).get().build()
         val arr = execute(req).getJSONArray("items")
         return buildList {
             for (i in 0 until arr.length()) {
@@ -77,7 +79,7 @@ object ApiClient {
                     Zone(
                         id = o.getInt("id").toString(),
                         code = code,
-                        name = o.getString("name"),
+                        name = ContentLabels.zone(code, o.getString("name")),
                         icon = style.icon,
                         colorArgb = style.colorArgb,
                     ),
@@ -92,7 +94,10 @@ object ApiClient {
         return ShiftInfo(
             shiftId = o.getInt("shiftId"),
             shiftCode = o.getString("shiftCode"),
-            shiftLabel = o.getString("shiftLabel"),
+            shiftLabel = ContentLabels.shift(
+                o.getString("shiftCode"),
+                o.getString("shiftLabel"),
+            ),
             sessionDate = o.getString("sessionDate"),
             canSubmit = o.getBoolean("canSubmit"),
             formOpenTime = o.optString("formOpenTime"),
@@ -100,9 +105,10 @@ object ApiClient {
         )
     }
 
-    fun fetchMachines(zoneId: String, date: String): List<Device> {
+    fun fetchMachines(zoneId: String, date: String, userId: Int? = null): List<Device> {
+        val uid = if (userId != null) "&userId=$userId" else ""
         val req = Request.Builder()
-            .url(url("api/zones/$zoneId/machines?date=$date"))
+            .url(url("api/zones/$zoneId/machines?date=$date$uid"))
             .get()
             .build()
         val arr = execute(req).getJSONArray("items")
@@ -115,14 +121,27 @@ object ApiClient {
                     "draft" -> DeviceWorkStatus.Draft
                     else -> DeviceWorkStatus.Todo
                 }
+                val zoneCode = o.optString("zoneCode").ifBlank { null }
                 add(
                     Device(
                         id = o.getString("id"),
                         code = o.getString("code"),
-                        name = o.getString("name"),
-                        location = o.optString("location"),
+                        name = ContentLabels.machine(
+                            o.getString("code"),
+                            o.getString("name"),
+                        ),
+                        location = ContentLabels.zone(
+                            zoneCode,
+                            o.optString("location").ifBlank { null },
+                        ),
                         zoneId = o.getInt("zoneId").toString(),
                         workStatus = work,
+                        checkStatus = o.optString("checkStatus").ifBlank { null }
+                            ?.takeIf { it != "null" },
+                        checkedBy = o.optString("checkedBy").ifBlank { null }
+                            ?.takeIf { it != "null" },
+                        machineStatus = o.optString("machineStatus").ifBlank { null }
+                            ?.takeIf { it != "null" },
                         lastCheck = o.optString("lastCheck").ifBlank { null },
                     ),
                 )
@@ -137,7 +156,7 @@ object ApiClient {
         checkedBy: String,
         status: String,
         errorDescription: String?,
-    ): JSONObject {
+    ): SubmitCheckResult {
         val payload = JSONObject()
             .put("machineId", machineId)
             .put("shiftId", shiftId)
@@ -149,19 +168,173 @@ object ApiClient {
             .toString()
             .toRequestBody(jsonMedia)
         val req = Request.Builder().url(url("api/checks")).post(payload).build()
-        return execute(req)
+        val o = execute(req)
+        val incidentRaw = o.opt("incidentId")
+        val incidentId = when {
+            incidentRaw == null || incidentRaw == JSONObject.NULL -> null
+            else -> incidentRaw.toString().takeIf { it.isNotBlank() && it != "null" }
+        }
+        return SubmitCheckResult(
+            checkId = o.optLong("checkId").takeIf { o.has("checkId") },
+            incidentId = incidentId,
+            status = o.optString("status", status),
+        )
+    }
+
+    fun fetchIncidents(zoneId: String?, userId: Int?): List<IncidentSummary> {
+        val q = buildList {
+            if (!zoneId.isNullOrBlank()) add("zoneId=$zoneId")
+            if (userId != null) add("userId=$userId")
+        }.joinToString("&")
+        val req = Request.Builder().url(url("api/tablet/incidents?$q")).get().build()
+        val arr = execute(req).getJSONArray("items")
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    IncidentSummary(
+                        incidentId = o.getString("incidentId"),
+                        conversationId = o.optString("conversationId").ifBlank { null }
+                            ?.takeIf { it != "null" },
+                        isActive = o.optBoolean("isActive", false),
+                        chatLocked = o.optBoolean("chatLocked", false),
+                        incidentStatus = o.optString("incidentStatus"),
+                        reason = o.optString("reason").ifBlank { null },
+                        machineId = o.optString("machineId"),
+                        deviceCode = o.getString("deviceCode"),
+                        deviceName = ContentLabels.machine(
+                            o.getString("deviceCode"),
+                            o.optString("deviceName"),
+                        ),
+                        zoneCode = o.optString("zoneCode").ifBlank { null },
+                        zoneName = ContentLabels.zone(
+                            o.optString("zoneCode").ifBlank { null },
+                            o.optString("zoneName").ifBlank { null },
+                        ),
+                        checkedBy = o.optString("checkedBy").ifBlank { null },
+                        sessionDate = o.optString("sessionDate").ifBlank { null },
+                        shiftLabel = ContentLabels.shift(
+                            o.optString("shiftCode").ifBlank { null },
+                            o.optString("shiftLabel").ifBlank { null },
+                        ),
+                        lastMessage = o.optString("lastMessage").ifBlank { null },
+                        lastMessageAt = o.optString("lastMessageAt").ifBlank { null },
+                        messageCount = o.optInt("messageCount", 0),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun fetchMessages(incidentId: String): List<ChatMessage> {
+        val req = Request.Builder()
+            .url(url("api/tablet/incidents/$incidentId/messages"))
+            .get()
+            .build()
+        val arr = execute(req).getJSONArray("items")
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(parseChatMessage(o))
+            }
+        }
+    }
+
+    fun sendTabletMessage(
+        incidentId: String,
+        userId: Int,
+        text: String,
+        sourceLang: String? = null,
+    ): ChatMessage {
+        val payload = JSONObject()
+            .put("userId", userId)
+            .put("text", text)
+        if (!sourceLang.isNullOrBlank()) {
+            payload.put("sourceLang", sourceLang)
+        }
+        val req = Request.Builder()
+            .url(url("api/tablet/incidents/$incidentId/messages"))
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        return parseChatMessage(execute(req))
+    }
+
+    /**
+     * Same endpoint as Web Manager — fills MessageTranslations cache (vi/en/ko).
+     */
+    fun translateMessage(messageId: String, targetLang: String): ChatMessageTranslation {
+        val payload = JSONObject()
+            .put("targetLang", targetLang)
+            .toString()
+            .toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(url("api/manager/messages/$messageId/translate"))
+            .post(payload)
+            .build()
+        val o = execute(req)
+        val trObj = o.optJSONObject("translations")
+        val map = mutableMapOf<String, String>()
+        if (trObj != null) {
+            for (key in trObj.keys()) {
+                val v = trObj.optString(key)
+                if (v.isNotBlank()) map[key] = v
+            }
+        }
+        val translated = o.optString("translatedText").ifBlank {
+            map[targetLang].orEmpty()
+        }
+        return ChatMessageTranslation(
+            messageId = o.optString("messageId", messageId),
+            targetLang = o.optString("targetLang", targetLang),
+            translatedText = translated,
+            originalText = o.optString("text"),
+            translations = map,
+        )
+    }
+
+    private fun parseChatMessage(o: JSONObject): ChatMessage {
+        val trObj = o.optJSONObject("translations")
+        val map = mutableMapOf<String, String>()
+        if (trObj != null) {
+            for (key in trObj.keys()) {
+                val v = trObj.optString(key)
+                if (v.isNotBlank()) map[key] = v
+            }
+        }
+        return ChatMessage(
+            id = o.getString("id"),
+            text = o.getString("text"),
+            sender = o.optString("sender", "tablet"),
+            senderName = o.optString("senderName"),
+            createdAt = o.optString("createdAt").ifBlank { null },
+            sourceLang = o.optString("sourceLang").ifBlank { null },
+            translations = map,
+        )
     }
 }
 
+data class ChatMessageTranslation(
+    val messageId: String,
+    val targetLang: String,
+    val translatedText: String,
+    val originalText: String,
+    val translations: Map<String, String>,
+)
+
 private data class ZoneStyle(val icon: String, val colorArgb: Long) {
     companion object {
-        fun forCode(code: String): ZoneStyle = when (code) {
-            "zone-a" -> ZoneStyle("Factory", 0xFF1B5A8AL)
-            "zone-b" -> ZoneStyle("Wrench", 0xFFE86B12L)
-            "zone-c" -> ZoneStyle("Zap", 0xFFE6A800L)
-            "zone-tech" -> ZoneStyle("Badge", 0xFF9B3DCCL)
-            "zone-power" -> ZoneStyle("Shield", 0xFF2E9B57L)
-            "zone-wh" -> ZoneStyle("Forklift", 0xFF2299B3L)
+        /** Codes match SmartFactoryDB Zones.ZoneCode (BP1…BP6). */
+        fun forCode(code: String): ZoneStyle = when (code.uppercase()) {
+            "BP1" -> ZoneStyle("Factory", 0xFF1B5A8AL)
+            "BP2" -> ZoneStyle("Wrench", 0xFFE86B12L)
+            "BP3" -> ZoneStyle("Zap", 0xFFE6A800L)
+            "BP4" -> ZoneStyle("Badge", 0xFF9B3DCCL)
+            "BP5" -> ZoneStyle("Shield", 0xFF2E9B57L)
+            "BP6" -> ZoneStyle("Forklift", 0xFF2299B3L)
+            "BP7" -> ZoneStyle("Factory", 0xFF3D5A80L)
+            "BP8" -> ZoneStyle("Wrench", 0xFFC45C26L)
+            "BP9" -> ZoneStyle("Zap", 0xFF5C6BC0L)
+            "BP10" -> ZoneStyle("Shield", 0xFF00897BL)
             else -> ZoneStyle("Factory", 0xFF1B5A8AL)
         }
     }

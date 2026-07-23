@@ -11,13 +11,18 @@ import com.smartfactory.tablet.data.AuthUser
 import com.smartfactory.tablet.data.DeviceSessionState
 import com.smartfactory.tablet.data.DeviceWorkStatus
 import com.smartfactory.tablet.data.MockData
+import com.smartfactory.tablet.data.PeerTyping
+import com.smartfactory.tablet.data.SocketClient
 import com.smartfactory.tablet.data.UserType
 import com.smartfactory.tablet.data.Zone
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalTime
@@ -37,6 +42,20 @@ class AppViewModel : ViewModel() {
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
 
+    private val _translatingMessageId = MutableStateFlow<String?>(null)
+    val translatingMessageId: StateFlow<String?> = _translatingMessageId.asStateFlow()
+
+    private val _peerTyping = MutableStateFlow<PeerTyping?>(null)
+    val peerTyping: StateFlow<PeerTyping?> = _peerTyping.asStateFlow()
+
+    private var chatPollJob: Job? = null
+    private var typingIdleJob: Job? = null
+    private var typingActive = false
+
+    private companion object {
+        const val TYPING_IDLE_MS = 1500L
+    }
+
     fun consumeToast() {
         _toast.value = null
     }
@@ -54,18 +73,22 @@ class AppViewModel : ViewModel() {
                     when {
                         user.userType != UserType.Tablet -> LoginResult.AdminNotAllowed
                         else -> {
-                            val zones = ApiClient.fetchZones()
+                            val zones = ApiClient.fetchZones(user.userId)
                             val shift = ApiClient.fetchCurrentShift()
                             _session.update {
                                 it.copy(
                                     user = user,
                                     selectedZoneId = user.zoneId,
                                     selectedZoneName = user.zoneName,
+                                    selectedZoneCode = user.zoneCode,
                                     zones = zones,
                                     shiftId = shift.shiftId,
+                                    shiftCode = shift.shiftCode,
                                     shiftLabel = shift.shiftLabel,
                                     sessionDate = shift.sessionDate,
                                     canSubmit = shift.canSubmit,
+                                    formOpenTime = shift.formOpenTime,
+                                    formDeadlineTime = shift.formDeadlineTime,
                                     loading = false,
                                 )
                             }
@@ -87,6 +110,7 @@ class AppViewModel : ViewModel() {
     }
 
     fun logout() {
+        stopChatPolling()
         _session.value = AppSession()
     }
 
@@ -96,6 +120,7 @@ class AppViewModel : ViewModel() {
                 it.copy(
                     selectedZoneId = zone.id,
                     selectedZoneName = zone.name,
+                    selectedZoneCode = zone.code,
                     loading = true,
                 )
             }
@@ -114,9 +139,12 @@ class AppViewModel : ViewModel() {
                     _session.update {
                         it.copy(
                             shiftId = shift.shiftId,
+                            shiftCode = shift.shiftCode,
                             shiftLabel = shift.shiftLabel,
                             sessionDate = shift.sessionDate,
                             canSubmit = shift.canSubmit,
+                            formOpenTime = shift.formOpenTime,
+                            formDeadlineTime = shift.formDeadlineTime,
                         )
                     }
                     refreshDevicesInternal()
@@ -130,13 +158,24 @@ class AppViewModel : ViewModel() {
     private suspend fun refreshDevicesInternal(): Boolean = withContext(Dispatchers.IO) {
         val zoneId = _session.value.selectedZoneId ?: return@withContext false
         val date = _session.value.sessionDate
+        val userId = _session.value.user?.userId
         try {
-            val devices = ApiClient.fetchMachines(zoneId, date)
+            val devices = ApiClient.fetchMachines(zoneId, date, userId)
+            val prev = _session.value.deviceStates
             val states = devices.associate { d ->
-                d.id to DeviceSessionState(
-                    status = d.workStatus,
-                    lastCheck = d.lastCheck,
-                )
+                val local = prev[d.id]
+                if (local?.status == DeviceWorkStatus.Draft &&
+                    d.workStatus == DeviceWorkStatus.Todo
+                ) {
+                    d.id to local
+                } else {
+                    d.id to DeviceSessionState(
+                        status = d.workStatus,
+                        checkStatus = d.checkStatus,
+                        checkedBy = d.checkedBy.orEmpty(),
+                        lastCheck = d.lastCheck,
+                    )
+                }
             }
             _session.update { it.copy(devices = devices, deviceStates = states) }
             true
@@ -178,31 +217,40 @@ class AppViewModel : ViewModel() {
         generalNote: String,
         checkedBy: String,
         progress: Int,
-        onDone: (Boolean) -> Unit,
+        onDone: (ok: Boolean, incidentId: String?) -> Unit,
     ) {
         viewModelScope.launch {
             val s = _session.value
             if (!s.canSubmit) {
                 showToast("Ngoài cửa sổ gửi — không thể gửi báo cáo")
-                onDone(false)
+                onDone(false, null)
                 return@launch
             }
             val current = deviceState(deviceId)
-            if (current.status == DeviceWorkStatus.Submitted) {
-                showToast("Thiết bị này đã gửi trong ca hiện tại")
-                onDone(false)
+            if (current.status == DeviceWorkStatus.Submitted ||
+                current.status == DeviceWorkStatus.Missed
+            ) {
+                showToast(
+                    when (current.checkStatus?.uppercase()) {
+                        "OK" -> "Thiết bị đã kiểm OK trong ca hiện tại"
+                        "NG" -> "Thiết bị đã ghi NG trong ca hiện tại"
+                        "MISSING" -> "Thiết bị đã quá hạn (MISSING) — không gửi lại"
+                        else -> "Thiết bị này đã có kết quả kiểm tra trong ca hiện tại"
+                    },
+                )
+                onDone(false, null)
                 return@launch
             }
             val allQuestions = MockData.sampleChecklist.groups.flatMap { it.questions }
             val answered = allQuestions.count { answers[it.id]?.value != null }
             if (answered < allQuestions.size) {
                 showToast("Còn ${allQuestions.size - answered} câu chưa trả lời")
-                onDone(false)
+                onDone(false, null)
                 return@launch
             }
             if (checkedBy.isBlank()) {
                 showToast("Vui lòng gõ họ tên xác nhận (CheckedBy)")
-                onDone(false)
+                onDone(false, null)
                 return@launch
             }
             val fails = allQuestions.filter { answers[it.id]?.value == AnswerValue.Fail }
@@ -210,7 +258,7 @@ class AppViewModel : ViewModel() {
                 val a = answers[q.id]
                 if (a?.note.isNullOrBlank()) {
                     showToast("NG cần lý do: ${q.text}")
-                    onDone(false)
+                    onDone(false, null)
                     return@launch
                 }
             }
@@ -230,13 +278,14 @@ class AppViewModel : ViewModel() {
             val shiftId = s.shiftId
             if (shiftId == null) {
                 showToast("Chưa có shiftId từ SQL")
-                onDone(false)
+                onDone(false, null)
                 return@launch
             }
 
+            var incidentId: String? = null
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    ApiClient.submitCheck(
+                    val result = ApiClient.submitCheck(
                         machineId = deviceId.toInt(),
                         shiftId = shiftId,
                         userId = s.user?.userId,
@@ -244,6 +293,7 @@ class AppViewModel : ViewModel() {
                         status = status,
                         errorDescription = errorDescription,
                     )
+                    incidentId = result.incidentId
                     true
                 } catch (e: Exception) {
                     showToast(e.message ?: "Gửi SQL thất bại")
@@ -256,6 +306,7 @@ class AppViewModel : ViewModel() {
                     deviceId,
                     DeviceSessionState(
                         status = DeviceWorkStatus.Submitted,
+                        checkStatus = status,
                         answers = answers,
                         generalNote = generalNote,
                         checkedBy = checkedBy.trim(),
@@ -263,13 +314,251 @@ class AppViewModel : ViewModel() {
                         lastCheck = nowTimeLabel(),
                     ),
                 )
-                showToast(
-                    if (hasNg) "Đã gửi NG → DailyChecks + TaskIncidents"
-                    else "Đã gửi OK → DailyChecks",
-                )
+                showToast(if (hasNg) "Đã gửi NG — mở chat sự cố" else "Đã gửi OK")
                 refreshDevicesInternal()
             }
+            onDone(ok, if (hasNg) incidentId else null)
+        }
+    }
+
+    fun refreshIncidents(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            val s = _session.value
+            val zoneId = s.selectedZoneId
+            val userId = s.user?.userId
+            if (zoneId == null && userId == null) {
+                onDone()
+                return@launch
+            }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val list = ApiClient.fetchIncidents(zoneId, null)
+                    _session.update { it.copy(incidents = list) }
+                }.onFailure { showToast(it.message ?: "Không tải được sự cố") }
+            }
+            onDone()
+        }
+    }
+
+    fun openIncidentChat(incidentId: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            _session.update { it.copy(activeIncidentId = incidentId, chatMessages = emptyList()) }
+            _peerTyping.value = null
+            refreshMessagesInternal(incidentId)
+            startChatPolling(incidentId)
+            joinTypingRoom(incidentId)
+            onDone()
+        }
+    }
+
+    fun closeIncidentChat() {
+        val incidentId = _session.value.activeIncidentId
+        stopTyping(incidentId)
+        leaveTypingRoom(incidentId)
+        stopChatPolling()
+        _peerTyping.value = null
+        _session.update { it.copy(activeIncidentId = null, chatMessages = emptyList()) }
+    }
+
+    fun onChatDraftChanged(draft: String, chatLocked: Boolean) {
+        val incidentId = _session.value.activeIncidentId ?: return
+        if (chatLocked) {
+            stopTyping(incidentId)
+            return
+        }
+        if (draft.isBlank()) {
+            stopTyping(incidentId)
+            return
+        }
+        signalTyping(incidentId)
+    }
+
+    fun onChatDraftBlur() {
+        stopTyping(_session.value.activeIncidentId)
+    }
+
+    fun sendChatMessage(text: String, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val s = _session.value
+            val incidentId = s.activeIncidentId
+            val userId = s.user?.userId
+            val body = text.trim()
+            if (incidentId == null || userId == null || body.isBlank()) {
+                onDone(false)
+                return@launch
+            }
+            val incident = s.incidents.find { it.incidentId == incidentId }
+            if (incident?.chatLocked == true) {
+                showToast("Phòng chat đã khóa")
+                onDone(false)
+                return@launch
+            }
+            stopTyping(incidentId)
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val sourceLang = s.uiLocale.ifBlank { "vi" }
+                    val msg = ApiClient.sendTabletMessage(incidentId, userId, body, sourceLang)
+                    _session.update { it.copy(chatMessages = it.chatMessages + msg) }
+                    runCatching {
+                        val list = ApiClient.fetchIncidents(s.selectedZoneId, null)
+                        _session.update { sess -> sess.copy(incidents = list) }
+                    }
+                    true
+                } catch (e: Exception) {
+                    showToast(e.message ?: "Gửi tin thất bại")
+                    false
+                }
+            }
             onDone(ok)
+        }
+    }
+
+    /** Same translate pipeline as Web: glossary + MyMemory → MessageTranslations. */
+    fun translateChatMessage(messageId: String, targetLang: String, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val existing = _session.value.chatMessages.find { it.id == messageId }
+            if (existing == null) {
+                onDone(false)
+                return@launch
+            }
+            if (!existing.translations[targetLang].isNullOrBlank()) {
+                onDone(true)
+                return@launch
+            }
+            _translatingMessageId.value = messageId
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val result = ApiClient.translateMessage(messageId, targetLang)
+                    if (result.translatedText.isBlank()) {
+                        showToast("Dịch thất bại")
+                        false
+                    } else {
+                        _session.update { sess ->
+                            sess.copy(
+                                chatMessages = sess.chatMessages.map { m ->
+                                    if (m.id != messageId) m
+                                    else m.copy(
+                                        translations = m.translations + result.translations +
+                                            (targetLang to result.translatedText),
+                                    )
+                                },
+                            )
+                        }
+                        true
+                    }
+                } catch (e: Exception) {
+                    showToast(e.message ?: "Dịch thất bại")
+                    false
+                }
+            }
+            _translatingMessageId.value = null
+            onDone(ok)
+        }
+    }
+
+    fun setUiLocale(locale: String) {
+        val lang = locale.lowercase().trim()
+        if (lang !in setOf("vi", "en", "ko")) return
+        _session.update { it.copy(uiLocale = lang) }
+    }
+
+    private fun typingMeta(): Triple<Int?, String, String> {
+        val u = _session.value.user
+        return Triple(
+            u?.userId,
+            u?.username.orEmpty(),
+            if (u?.userType == UserType.Admin) "admin" else "tablet",
+        )
+    }
+
+    private fun joinTypingRoom(incidentId: String) {
+        val (userId, username, userType) = typingMeta()
+        SocketClient.setTypingListener { event ->
+            if (event.incidentId != incidentId) return@setTypingListener
+            val selfId = _session.value.user?.userId
+            if (event.userId != null && selfId != null && event.userId == selfId) return@setTypingListener
+            if (event.isTyping) {
+                _peerTyping.value = PeerTyping(
+                    userId = event.userId,
+                    username = event.username,
+                    userType = event.userType,
+                )
+            } else {
+                val prev = _peerTyping.value
+                if (prev != null &&
+                    event.userId != null &&
+                    prev.userId != null &&
+                    event.userId != prev.userId
+                ) {
+                    return@setTypingListener
+                }
+                _peerTyping.value = null
+            }
+        }
+        SocketClient.joinIncident(incidentId, userId, username, userType)
+    }
+
+    private fun leaveTypingRoom(incidentId: String?) {
+        if (incidentId == null) return
+        val (userId, _, _) = typingMeta()
+        SocketClient.leaveIncident(incidentId, userId)
+        SocketClient.setTypingListener(null)
+    }
+
+    private fun signalTyping(incidentId: String) {
+        val (userId, username, userType) = typingMeta()
+        typingActive = true
+        SocketClient.typingStart(incidentId, userId, username, userType)
+        typingIdleJob?.cancel()
+        typingIdleJob = viewModelScope.launch {
+            delay(TYPING_IDLE_MS)
+            stopTyping(incidentId)
+        }
+    }
+
+    private fun stopTyping(incidentId: String?) {
+        typingIdleJob?.cancel()
+        typingIdleJob = null
+        if (incidentId == null || !typingActive) {
+            typingActive = false
+            return
+        }
+        typingActive = false
+        val (userId, username, userType) = typingMeta()
+        SocketClient.typingStop(incidentId, userId, username, userType)
+    }
+
+    private fun startChatPolling(incidentId: String) {
+        stopChatPolling()
+        chatPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(4000)
+                refreshMessagesInternal(incidentId)
+            }
+        }
+    }
+
+    private fun stopChatPolling() {
+        chatPollJob?.cancel()
+        chatPollJob = null
+    }
+
+    private suspend fun refreshMessagesInternal(incidentId: String) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val prev = _session.value.chatMessages.associateBy { it.id }
+                val msgs = ApiClient.fetchMessages(incidentId).map { m ->
+                    val old = prev[m.id]
+                    if (old == null) m
+                    else m.copy(translations = old.translations + m.translations)
+                }
+                _session.update { it.copy(chatMessages = msgs) }
+                runCatching {
+                    val s = _session.value
+                    val list = ApiClient.fetchIncidents(s.selectedZoneId, null)
+                    _session.update { it.copy(incidents = list) }
+                }
+            }
         }
     }
 
@@ -281,4 +570,10 @@ class AppViewModel : ViewModel() {
 
     private fun nowTimeLabel(): String =
         LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+
+    override fun onCleared() {
+        closeIncidentChat()
+        SocketClient.disconnect()
+        super.onCleared()
+    }
 }

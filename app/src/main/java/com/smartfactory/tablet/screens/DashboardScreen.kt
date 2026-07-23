@@ -22,14 +22,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -38,12 +42,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import com.smartfactory.tablet.data.AppSession
-import com.smartfactory.tablet.data.Device
-import com.smartfactory.tablet.data.DeviceWorkStatus
-import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.components.AppShell
 import com.smartfactory.tablet.components.ShiftBanner
+import com.smartfactory.tablet.data.AppSession
+import com.smartfactory.tablet.data.ContentLabels
+import com.smartfactory.tablet.data.Device
+import com.smartfactory.tablet.data.DeviceSessionState
+import com.smartfactory.tablet.data.DeviceWorkStatus
+import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.theme.Danger
 import com.smartfactory.tablet.theme.DangerSoft
 import com.smartfactory.tablet.theme.Muted
@@ -63,6 +69,8 @@ fun DashboardScreen(
     onBack: () -> Unit,
     onLogout: () -> Unit,
     onOpenDevice: (String) -> Unit,
+    onOpenIncidents: () -> Unit,
+    onOpenChatForDevice: (String) -> Unit,
     onQrMock: () -> Unit,
 ) {
     LaunchedEffect(session.selectedZoneId) {
@@ -71,30 +79,40 @@ fun DashboardScreen(
 
     val devices = viewModel.devicesForSelectedZone()
     val enriched = devices.map { d -> d to viewModel.deviceState(d.id) }
-    val submitted = enriched.count { it.second.status == DeviceWorkStatus.Submitted }
+    val okCount = enriched.count { it.second.checkStatus.equals("OK", true) }
+    val ngCount = enriched.count { it.second.checkStatus.equals("NG", true) }
     val draft = enriched.count { it.second.status == DeviceWorkStatus.Draft }
     val todo = enriched.count { it.second.status == DeviceWorkStatus.Todo }
-    val missed = enriched.count { it.second.status == DeviceWorkStatus.Missed }
+    val missed = enriched.count {
+        it.second.status == DeviceWorkStatus.Missed ||
+            it.second.checkStatus.equals("MISSING", true)
+    }
+    val done = okCount + ngCount
     val total = enriched.size
+    val zoneTitle = ContentLabels.zone(session.selectedZoneCode, session.selectedZoneName)
 
     Box(modifier = Modifier.fillMaxSize()) {
         AppShell(
-            title = session.selectedZoneName ?: "Zone",
-            subtitle = "${session.shiftLabel} · ${session.sessionDate} · SmartFactory",
-            username = session.user?.username ?: "tablet",
+            title = zoneTitle,
+            subtitle = "${session.shiftLabel} · ${session.sessionDate}",
+            username = ContentLabels.tablet(session.user?.username),
             showBack = true,
             onBack = onBack,
             onLogout = onLogout,
             footer = {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "$submitted/$total thiết bị đã gửi",
+                        "$done/$total thiết bị đã kiểm",
                         style = MaterialTheme.typography.titleMedium,
                         color = OnSurface,
                     )
                     Text(
-                        "$draft đang làm · $todo chưa làm" +
-                            if (missed > 0) " · $missed MISSING" else "",
+                        buildString {
+                            append("$todo chưa kiểm")
+                            if (draft > 0) append(" · $draft đang làm dở")
+                            if (missed > 0) append(" · $missed quá hạn")
+                            if (ngCount > 0) append(" · $ngCount NG")
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Muted,
                     )
@@ -108,7 +126,7 @@ fun DashboardScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(if (total == 0) 0f else submitted.toFloat() / total)
+                            .fillMaxWidth(if (total == 0) 0f else done.toFloat() / total)
                             .height(8.dp)
                             .background(Success),
                     )
@@ -129,6 +147,8 @@ fun DashboardScreen(
                         shiftLabel = session.shiftLabel,
                         sessionDate = session.sessionDate,
                         canSubmit = session.canSubmit,
+                        formOpenTime = session.formOpenTime,
+                        formDeadlineTime = session.formDeadlineTime,
                     )
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -136,10 +156,10 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        StatCard("Đã gửi", submitted, SuccessSoft, Success, Modifier.weight(1f))
-                        StatCard("Đang làm", draft, WarningSoft, Warning, Modifier.weight(1f))
-                        StatCard("Chưa làm", todo, Surface, OnSurface, Modifier.weight(1f))
-                        StatCard("MISSING", missed, DangerSoft, Danger, Modifier.weight(1f))
+                        StatCard("OK", okCount, SuccessSoft, Success, Modifier.weight(1f))
+                        StatCard("NG", ngCount, DangerSoft, Danger, Modifier.weight(1f))
+                        StatCard("Chưa kiểm", todo + draft, WarningSoft, Warning, Modifier.weight(1f))
+                        StatCard("Quá hạn", missed, Surface, OnSurface, Modifier.weight(1f))
                     }
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -148,22 +168,35 @@ fun DashboardScreen(
                             .fillMaxWidth()
                             .padding(top = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             "Thiết bị cần kiểm tra",
                             style = MaterialTheme.typography.titleLarge,
                             color = OnSurface,
                         )
-                        Text("$total máy", style = MaterialTheme.typography.bodyMedium, color = Muted)
+                        TextButton(onClick = onOpenIncidents) {
+                            Icon(
+                                Icons.Default.Forum,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text("  Chat sự cố")
+                        }
                     }
                 }
                 items(enriched, key = { it.first.id }) { (device, state) ->
                     DeviceCard(
                         device = device,
-                        status = state.status,
-                        lastCheck = state.lastCheck,
-                        progress = state.progress,
-                        onClick = { onOpenDevice(device.id) },
+                        state = state,
+                        onClick = {
+                            if (state.checkStatus.equals("NG", true)) {
+                                onOpenChatForDevice(device.id)
+                            } else {
+                                onOpenDevice(device.id)
+                            }
+                        },
+                        onOpenChecklist = { onOpenDevice(device.id) },
                     )
                 }
             }
@@ -211,13 +244,13 @@ private fun StatCard(
 @Composable
 private fun DeviceCard(
     device: Device,
-    status: DeviceWorkStatus,
-    lastCheck: String?,
-    progress: Int,
+    state: DeviceSessionState,
     onClick: () -> Unit,
+    onOpenChecklist: () -> Unit,
 ) {
-    val ui = statusUi(status)
+    val ui = statusUi(state)
     val shape = RoundedCornerShape(18.dp)
+    val isNg = state.checkStatus.equals("NG", true)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -244,11 +277,21 @@ private fun DeviceCard(
         ) {
             Icon(Icons.Default.Place, contentDescription = null, tint = Muted, modifier = Modifier.size(14.dp))
             Text(device.location, style = MaterialTheme.typography.bodyMedium, color = Muted)
-            if (lastCheck != null) {
-                Text("· $lastCheck", style = MaterialTheme.typography.bodyMedium, color = Muted)
+            if (state.lastCheck != null) {
+                Text("· ${state.lastCheck}", style = MaterialTheme.typography.bodyMedium, color = Muted)
             }
         }
-        if (status == DeviceWorkStatus.Draft) {
+        if (state.checkedBy.isNotBlank() &&
+            (state.checkStatus.equals("OK", true) || state.checkStatus.equals("NG", true))
+        ) {
+            Text(
+                "CheckedBy: ${state.checkedBy}",
+                style = MaterialTheme.typography.bodySmall,
+                color = Muted,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+        if (state.status == DeviceWorkStatus.Draft) {
             Box(
                 modifier = Modifier
                     .padding(top = 10.dp)
@@ -259,20 +302,43 @@ private fun DeviceCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(progress / 100f)
+                        .fillMaxWidth(state.progress / 100f)
                         .height(6.dp)
                         .background(Warning),
                 )
             }
         }
-        Box(
+        Row(
             modifier = Modifier
-                .padding(top = 12.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(ui.tint.copy(alpha = 0.15f))
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .fillMaxWidth()
+                .padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(ui.label, color = ui.tint, style = MaterialTheme.typography.labelLarge)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ui.tint.copy(alpha = 0.15f))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(ui.label, color = ui.tint, style = MaterialTheme.typography.labelLarge)
+            }
+            if (isNg) {
+                Text(
+                    "Mở chat với Web →",
+                    color = Primary,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+        if (isNg) {
+            Button(
+                onClick = onOpenChecklist,
+                modifier = Modifier.padding(top = 8.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Primary),
+            ) {
+                Text("Xem phiếu")
+            }
         }
     }
 }
@@ -284,9 +350,18 @@ private data class StatusUi(
     val bg: Color,
 )
 
-private fun statusUi(status: DeviceWorkStatus): StatusUi = when (status) {
-    DeviceWorkStatus.Todo -> StatusUi("Chưa làm", Icons.Default.RadioButtonUnchecked, Muted, Surface)
-    DeviceWorkStatus.Draft -> StatusUi("Đang làm dở", Icons.Default.EditNote, Warning, WarningSoft)
-    DeviceWorkStatus.Submitted -> StatusUi("Đã gửi", Icons.Default.CheckCircle, Success, SuccessSoft)
-    DeviceWorkStatus.Missed -> StatusUi("MISSING", Icons.Default.Warning, Danger, DangerSoft)
+private fun statusUi(state: DeviceSessionState): StatusUi {
+    val label = ContentLabels.checkStatus(state.checkStatus, state.status)
+    return when {
+        state.checkStatus.equals("OK", true) ->
+            StatusUi(label, Icons.Default.CheckCircle, Success, SuccessSoft)
+        state.checkStatus.equals("NG", true) ->
+            StatusUi(label, Icons.Default.Warning, Danger, DangerSoft)
+        state.checkStatus.equals("MISSING", true) || state.status == DeviceWorkStatus.Missed ->
+            StatusUi(label, Icons.Default.Warning, Danger, DangerSoft)
+        state.status == DeviceWorkStatus.Draft ->
+            StatusUi(label, Icons.Default.EditNote, Warning, WarningSoft)
+        else ->
+            StatusUi(label, Icons.Default.RadioButtonUnchecked, Muted, Surface)
+    }
 }
