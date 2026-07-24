@@ -10,10 +10,13 @@ private val ColorScheme = lightColorScheme(
     secondary = PrimaryGlow,
     background = Background,
     surface = Surface,
+    surfaceVariant = MutedBg,
     onBackground = OnSurface,
     onSurface = OnSurface,
+    onSurfaceVariant = Muted,
     error = Danger,
     onError = OnPrimary,
+    outline = Border,
 )
 
 @Composable

@@ -220,6 +220,14 @@ object ApiClient {
                         lastMessage = o.optString("lastMessage").ifBlank { null },
                         lastMessageAt = o.optString("lastMessageAt").ifBlank { null },
                         messageCount = o.optInt("messageCount", 0),
+                        isOpen = o.optBoolean(
+                            "isOpen",
+                            o.optBoolean("isActive", false) &&
+                                o.optString("incidentStatus") != "resolved",
+                        ),
+                        lastActivityAt = o.optString("lastActivityAt").ifBlank { null }
+                            ?: o.optString("lastMessageAt").ifBlank { null },
+                        unreadCount = o.optInt("unreadCount", 0),
                     ),
                 )
             }
@@ -290,6 +298,41 @@ object ApiClient {
             originalText = o.optString("text"),
             translations = map,
         )
+    }
+
+    fun registerPushToken(
+        userId: Int,
+        platform: String,
+        token: String,
+        endpoint: String? = null,
+        p256dh: String? = null,
+        auth: String? = null,
+    ) {
+        val payload = JSONObject()
+            .put("userId", userId)
+            .put("platform", platform)
+            .put("token", token)
+        if (!endpoint.isNullOrBlank()) payload.put("endpoint", endpoint)
+        if (!p256dh.isNullOrBlank()) payload.put("p256dh", p256dh)
+        if (!auth.isNullOrBlank()) payload.put("auth", auth)
+        val req = Request.Builder()
+            .url(url("api/push/register"))
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        execute(req)
+    }
+
+    fun markChatRead(userId: Int, incidentId: String) {
+        val payload = JSONObject()
+            .put("userId", userId)
+            .put("incidentId", incidentId.toLongOrNull() ?: incidentId)
+            .toString()
+            .toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(url("api/chat/mark-read"))
+            .post(payload)
+            .build()
+        execute(req)
     }
 
     private fun parseChatMessage(o: JSONObject): ChatMessage {

@@ -20,12 +20,18 @@ Cùng Express `:3001`, path `/socket.io`, room `incident:{id}`.
 - Android: `data/SocketClient.kt` + IncidentChatScreen
 - Server: `server/src/typing-socket.js`
 
-## 2b. Real-time chat message push (P0) — DESIGN SAVED / DEFERRED
+## 2b. Real-time chat message push (P0) — DONE
 
-Emit sau POST message/resolve; Web + Android join khi mở chat; bỏ poll khi connected.
+Emit sau POST message/resolve; Web + Android join khi mở chat / zone / managers; bỏ poll khi socket connected.
 
-- Plan Cursor: `chat_realtime_socket.io_1b8f1d96.plan.md` (status: deferred)
-- FormWindow `server_shift_gate_trigger` / KPI push: làm sau, cùng bus Socket.IO
+- Server: `chat-socket.js` — `message:new`, `conversation:updated`, `incident:resolved`
+- Web: ChatBubbleDock + heads-up banner + Web Push (`sw-push.js`)
+- Android: ChatBubbleDock overlay + NotificationCompat + device token register
+
+## 2c. OS push tokens (P1) — DONE (optional env)
+
+- Table `DevicePushTokens`, `POST /api/push/register`, `GET /api/push/vapid-public-key`
+- FCM when `FCM_SERVER_KEY` set; Web Push when VAPID keys set
 
 ## 3. API auth hardening (P1)
 

@@ -6,7 +6,23 @@ import { fileURLToPath } from "url";
 import http from "http";
 import bcrypt from "bcryptjs";
 import { getPool, healthCheck, sql } from "./db.js";
-import { attachTypingSocket } from "./typing-socket.js";
+import {
+  attachChatSocket,
+  emitMessageNew,
+  emitIncidentResolved,
+} from "./chat-socket.js";
+import {
+  ensurePushTokensTable,
+  getVapidPublicKey,
+  recipientsForIncident,
+  sendChatPush,
+  upsertPushToken,
+} from "./push-notify.js";
+import {
+  ensureReadStateTable,
+  markConversationRead,
+  unreadByConversation,
+} from "./chat-read.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
@@ -575,7 +591,13 @@ app.get("/api/tablet/incidents", async (req, res) => {
               s.ShiftName AS shiftLabel,
               lastMsg.MessageText AS lastMessage,
               lastMsg.CreatedAt AS lastMessageAt,
-              ISNULL(msgCount.Cnt, 0) AS messageCount
+              ISNULL(msgCount.Cnt, 0) AS messageCount,
+              CASE
+                WHEN ti.IncidentStatus <> 'resolved'
+                     AND (c.IsActive = 1 OR c.IsActive IS NULL) THEN 1
+                ELSE 0
+              END AS isOpen,
+              ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) AS lastActivityAt
        FROM dbo.TaskIncidents ti
        INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
        INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
@@ -594,40 +616,68 @@ app.get("/api/tablet/incidents", async (req, res) => {
        ) msgCount
        WHERE ${filters.join(" AND ")}
        ORDER BY
-         CASE WHEN ti.IncidentStatus = 'resolved' THEN 1 ELSE 0 END,
+         CASE
+           WHEN ti.IncidentStatus <> 'resolved'
+                AND (c.IsActive = 1 OR c.IsActive IS NULL) THEN 0
+           ELSE 1
+         END,
          ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) DESC`,
     );
 
     res.json(
-      r.recordset.map((row) => ({
-        incidentId: String(row.incidentId),
-        conversationId: row.conversationId ? String(row.conversationId) : null,
-        isActive: !!(row.isActive === true || row.isActive === 1),
-        chatLocked:
-          row.incidentStatus === "resolved" ||
-          !(row.isActive === true || row.isActive === 1),
-        incidentStatus: row.incidentStatus,
-        reason: row.reason,
-        imageUrl: row.imageUrl || null,
-        machineId: String(row.machineId),
-        deviceCode: row.deviceCode,
-        deviceName: row.deviceName,
-        zoneId: row.zoneId,
-        zoneCode: row.zoneCode,
-        zoneName: row.zoneName,
-        checkedBy: row.checkedBy,
-        sessionDate: row.sessionDate
-          ? new Date(row.sessionDate).toISOString().slice(0, 10)
-          : null,
-        checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
-        shiftCode: row.shiftCode,
-        shiftLabel: row.shiftLabel,
-        lastMessage: row.lastMessage || null,
-        lastMessageAt: row.lastMessageAt
-          ? new Date(row.lastMessageAt).toISOString()
-          : null,
-        messageCount: row.messageCount || 0,
-      })),
+      await (async () => {
+        const rows = r.recordset.map((row) => {
+          const isActive = !!(row.isActive === true || row.isActive === 1);
+          const isOpen = row.isOpen === 1 || row.isOpen === true;
+          return {
+            incidentId: String(row.incidentId),
+            conversationId: row.conversationId ? String(row.conversationId) : null,
+            isActive,
+            isOpen,
+            chatLocked:
+              row.incidentStatus === "resolved" || !isActive,
+            incidentStatus: row.incidentStatus,
+            reason: row.reason,
+            imageUrl: row.imageUrl || null,
+            machineId: String(row.machineId),
+            deviceCode: row.deviceCode,
+            deviceName: row.deviceName,
+            zoneId: row.zoneId,
+            zoneCode: row.zoneCode,
+            zoneName: row.zoneName,
+            checkedBy: row.checkedBy,
+            sessionDate: row.sessionDate
+              ? new Date(row.sessionDate).toISOString().slice(0, 10)
+              : null,
+            checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
+            shiftCode: row.shiftCode,
+            shiftLabel: row.shiftLabel,
+            lastMessage: row.lastMessage || null,
+            lastMessageAt: row.lastMessageAt
+              ? new Date(row.lastMessageAt).toISOString()
+              : null,
+            lastActivityAt: row.lastActivityAt
+              ? new Date(row.lastActivityAt).toISOString()
+              : null,
+            messageCount: row.messageCount || 0,
+            unreadCount: 0,
+          };
+        });
+
+        const readerId = Number(req.query.userId || 0);
+        if (readerId) {
+          const convIds = rows
+            .map((x) => x.conversationId)
+            .filter(Boolean)
+            .map(Number);
+          const unreadMap = await unreadByConversation(readerId, convIds);
+          for (const row of rows) {
+            const cid = row.conversationId ? Number(row.conversationId) : 0;
+            row.unreadCount = unreadMap.get(cid) || 0;
+          }
+        }
+        return rows;
+      })(),
     );
   } catch (err) {
     console.error(err);
@@ -768,7 +818,19 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
          WHERE IncidentId = @incidentId AND IncidentStatus = 'pending'`,
       );
 
-    res.status(201).json({
+    const meta = await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `SELECT m.ZoneId AS zoneId, c.ConversationId AS conversationId
+         FROM dbo.Conversations c
+         INNER JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
+         INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+         INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+         WHERE c.IncidentId = @incidentId`,
+      );
+    const zoneId = meta.recordset[0]?.zoneId;
+    const messagePayload = {
       id: String(msg.MessageId),
       text,
       sourceLang: msg.SourceLang || sourceLang,
@@ -776,7 +838,39 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
       senderName: u.Username,
       createdAt: new Date(msg.CreatedAt).toISOString(),
       translations: {},
+    };
+    emitMessageNew({
+      incidentId,
+      conversationId: row.ConversationId,
+      zoneId,
+      message: messagePayload,
+      preview: {
+        lastMessage: text,
+        lastMessageAt: messagePayload.createdAt,
+        lastActivityAt: messagePayload.createdAt,
+        sender: "tablet",
+        senderName: u.Username,
+      },
     });
+    void (async () => {
+      try {
+        const recipients = await recipientsForIncident(incidentId);
+        await sendChatPush({
+          userIds: recipients.map((r) => r.userId),
+          excludeUserId: senderUserId,
+          title: `Chat · ${u.Username}`,
+          body: text.slice(0, 120),
+          data: {
+            type: "chat",
+            incidentId: String(incidentId),
+          },
+        });
+      } catch (e) {
+        console.warn("[push]", e.message);
+      }
+    })();
+
+    res.status(201).json(messagePayload);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -1187,8 +1281,10 @@ app.get("/api/manager/incidents", async (req, res) => {
   }
 });
 
-/** Danh sách phòng chat (mọi tablet / sự cố) — tim theo ten o client */
-app.get("/api/manager/conversations", async (_req, res) => {
+/** Danh sách phòng chat (mọi tablet / sự cố) — tim theo ten o client
+ *  ?userId= — kèm unreadCount theo user đó
+ */
+app.get("/api/manager/conversations", async (req, res) => {
   try {
     const pool = await getPool();
     const r = await pool.request().query(
@@ -1206,7 +1302,10 @@ app.get("/api/manager/conversations", async (_req, res) => {
           COALESCE(tablet.Username, emp.Username) AS tabletUsername,
           lastMsg.MessageText AS lastMessage,
           lastMsg.CreatedAt AS lastMessageAt,
-          ISNULL(msgCount.Cnt, 0) AS messageCount
+          ISNULL(msgCount.Cnt, 0) AS messageCount,
+          CASE WHEN c.IsActive = 1 AND ti.IncidentStatus <> 'resolved' THEN 1 ELSE 0 END AS isOpen,
+          ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) AS lastActivityAt,
+          z.ZoneId AS zoneId
        FROM dbo.Conversations c
        INNER JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
        INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
@@ -1238,31 +1337,47 @@ app.get("/api/manager/conversations", async (_req, res) => {
          ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) DESC`,
     );
 
-    res.json(
-      r.recordset.map((row) => {
-        const tabletUsername = row.tabletUsername || null;
-        return {
-          conversationId: String(row.conversationId),
-          incidentId: String(row.incidentId),
-          isActive: !!(row.isActive === true || row.isActive === 1),
-          incidentStatus: row.incidentStatus,
-          reason: row.reason,
-          deviceCode: row.deviceCode,
-          deviceName: row.deviceName,
-          zoneCode: row.zoneCode,
-          zoneName: row.zoneName,
-          checkedBy: row.checkedBy,
-          tabletUsername,
-          // Chỉ Users.Username — không dùng CheckedBy (họ tên người kiểm ≠ tài khoản tablet)
-          displayName: tabletUsername || "tablet",
-          lastMessage: row.lastMessage || null,
-          lastMessageAt: row.lastMessageAt
-            ? new Date(row.lastMessageAt).toISOString()
-            : null,
-          messageCount: row.messageCount || 0,
-        };
-      }),
-    );
+    const rows = r.recordset.map((row) => {
+      const tabletUsername = row.tabletUsername || null;
+      const isActive = !!(row.isActive === true || row.isActive === 1);
+      const isOpen = row.isOpen === 1 || row.isOpen === true;
+      return {
+        conversationId: String(row.conversationId),
+        incidentId: String(row.incidentId),
+        isActive,
+        isOpen,
+        incidentStatus: row.incidentStatus,
+        reason: row.reason,
+        deviceCode: row.deviceCode,
+        deviceName: row.deviceName,
+        zoneId: row.zoneId != null ? String(row.zoneId) : null,
+        zoneCode: row.zoneCode,
+        zoneName: row.zoneName,
+        checkedBy: row.checkedBy,
+        tabletUsername,
+        displayName: tabletUsername || "tablet",
+        lastMessage: row.lastMessage || null,
+        lastMessageAt: row.lastMessageAt
+          ? new Date(row.lastMessageAt).toISOString()
+          : null,
+        lastActivityAt: row.lastActivityAt
+          ? new Date(row.lastActivityAt).toISOString()
+          : null,
+        messageCount: row.messageCount || 0,
+        unreadCount: 0,
+      };
+    });
+
+    const readerId = Number(req.query.userId || 0);
+    if (readerId) {
+      const convIds = rows.map((x) => Number(x.conversationId));
+      const unreadMap = await unreadByConversation(readerId, convIds);
+      for (const row of rows) {
+        row.unreadCount = unreadMap.get(Number(row.conversationId)) || 0;
+      }
+    }
+
+    res.json(rows);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -1385,7 +1500,18 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
          WHERE IncidentId = @incidentId AND IncidentStatus = 'pending'`,
       );
 
-    res.status(201).json({
+    const meta = await pool
+      .request()
+      .input("incidentId", sql.BigInt, incidentId)
+      .query(
+        `SELECT m.ZoneId AS zoneId
+         FROM dbo.TaskIncidents ti
+         INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+         INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+         WHERE ti.IncidentId = @incidentId`,
+      );
+    const zoneId = meta.recordset[0]?.zoneId;
+    const messagePayload = {
       id: String(msg.MessageId),
       text,
       sourceLang: msg.SourceLang || sourceLang,
@@ -1393,7 +1519,39 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       senderName: user.recordset[0]?.Username || "admin",
       createdAt: new Date(msg.CreatedAt).toISOString(),
       translations: {},
+    };
+    emitMessageNew({
+      incidentId,
+      conversationId: row.ConversationId,
+      zoneId,
+      message: messagePayload,
+      preview: {
+        lastMessage: text,
+        lastMessageAt: messagePayload.createdAt,
+        lastActivityAt: messagePayload.createdAt,
+        sender: messagePayload.sender,
+        senderName: messagePayload.senderName,
+      },
     });
+    void (async () => {
+      try {
+        const recipients = await recipientsForIncident(incidentId);
+        await sendChatPush({
+          userIds: recipients.map((r) => r.userId),
+          excludeUserId: userId,
+          title: `Chat · ${messagePayload.senderName}`,
+          body: text.slice(0, 120),
+          data: {
+            type: "chat",
+            incidentId: String(incidentId),
+          },
+        });
+      } catch (e) {
+        console.warn("[push]", e.message);
+      }
+    })();
+
+    res.status(201).json(messagePayload);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -1531,6 +1689,42 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
       }
 
       await tx.commit();
+
+      const zoneR = await pool
+        .request()
+        .input("machineId", sql.Int, row.MachineId)
+        .query(`SELECT ZoneId FROM dbo.Machines WHERE MachineId = @machineId`);
+      const zoneId = zoneR.recordset[0]?.ZoneId;
+      const systemMsg = {
+        id: `sys-${incidentId}-${Date.now()}`,
+        text: "Quản lý đã xác nhận SỬA XONG. Phòng chat đã khóa.",
+        sender: "system",
+        senderName: "system",
+        createdAt: new Date().toISOString(),
+        translations: {},
+      };
+      emitIncidentResolved({
+        incidentId,
+        conversationId: row.ConversationId,
+        zoneId,
+        incidentStatus: "resolved",
+        isActive: false,
+        message: systemMsg,
+      });
+      emitMessageNew({
+        incidentId,
+        conversationId: row.ConversationId,
+        zoneId,
+        message: systemMsg,
+        preview: {
+          lastMessage: systemMsg.text,
+          lastMessageAt: systemMsg.createdAt,
+          lastActivityAt: systemMsg.createdAt,
+          sender: "system",
+          senderName: "system",
+        },
+      });
+
       res.json({ ok: true, incidentId, incidentStatus: "resolved" });
     } catch (e) {
       await tx.rollback();
@@ -1757,12 +1951,67 @@ app.post("/api/checks/finalize-shift", async (req, res) => {
   }
 });
 
-attachTypingSocket(httpServer);
+attachChatSocket(httpServer);
+
+app.get("/api/push/vapid-public-key", (_req, res) => {
+  const key = getVapidPublicKey();
+  if (!key) return res.status(404).json({ error: "VAPID chưa cấu hình" });
+  res.json({ publicKey: key });
+});
+
+app.post("/api/push/register", async (req, res) => {
+  try {
+    const userId = Number(req.body?.userId || 0);
+    const platform = String(req.body?.platform || "").toLowerCase();
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    if (platform !== "android" && platform !== "web") {
+      return res.status(400).json({ error: "platform phải là android | web" });
+    }
+    const token = String(req.body?.token || req.body?.endpoint || "").trim();
+    if (!token) return res.status(400).json({ error: "Thiếu token/endpoint" });
+
+    await upsertPushToken({
+      userId,
+      platform,
+      token,
+      endpoint: req.body?.endpoint || (platform === "web" ? token : null),
+      p256dh: req.body?.p256dh || req.body?.keys?.p256dh || null,
+      auth: req.body?.auth || req.body?.keys?.auth || null,
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Đánh dấu đã đọc phòng chat (cập nhật badge unread realtime) */
+app.post("/api/chat/mark-read", async (req, res) => {
+  try {
+    const userId = Number(req.body?.userId || 0);
+    const incidentId = Number(req.body?.incidentId || 0);
+    if (!userId || !incidentId) {
+      return res.status(400).json({ error: "Cần userId và incidentId" });
+    }
+    const result = await markConversationRead(userId, incidentId);
+    res.json(result);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+void ensurePushTokensTable().catch((err) =>
+  console.warn("[push] ensure table:", err.message),
+);
+void ensureReadStateTable().catch((err) =>
+  console.warn("[chat-read] ensure table:", err.message),
+);
 
 httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`SmartFactory API http://0.0.0.0:${PORT}`);
   console.log(`DB ${dbLabel()}`);
-  console.log("Socket.IO typing ready");
+  console.log("Socket.IO chat ready (typing + message events)");
   // Auto-flush unchecked machines to MISSING after form deadline
   void runDeadlineFinalizeJob();
   setInterval(() => void runDeadlineFinalizeJob(), 30_000);

@@ -1,6 +1,7 @@
 package com.smartfactory.tablet.session
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartfactory.tablet.data.AnswerState
 import com.smartfactory.tablet.data.AnswerValue
@@ -8,6 +9,7 @@ import com.smartfactory.tablet.data.ApiClient
 import com.smartfactory.tablet.data.ApiException
 import com.smartfactory.tablet.data.AppSession
 import com.smartfactory.tablet.data.AuthUser
+import com.smartfactory.tablet.data.ChatNotificationHelper
 import com.smartfactory.tablet.data.DeviceSessionState
 import com.smartfactory.tablet.data.DeviceWorkStatus
 import com.smartfactory.tablet.data.MockData
@@ -27,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 sealed class LoginResult {
     data class Success(val user: AuthUser) : LoginResult()
@@ -35,7 +38,14 @@ sealed class LoginResult {
     data class Error(val message: String) : LoginResult()
 }
 
-class AppViewModel : ViewModel() {
+data class ChatHeadsUp(
+    val id: String,
+    val incidentId: String,
+    val title: String,
+    val body: String,
+)
+
+class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _session = MutableStateFlow(AppSession())
     val session: StateFlow<AppSession> = _session.asStateFlow()
 
@@ -48,12 +58,25 @@ class AppViewModel : ViewModel() {
     private val _peerTyping = MutableStateFlow<PeerTyping?>(null)
     val peerTyping: StateFlow<PeerTyping?> = _peerTyping.asStateFlow()
 
+    private val _chatDockFocusIncidentId = MutableStateFlow<String?>(null)
+    val chatDockFocusIncidentId: StateFlow<String?> = _chatDockFocusIncidentId.asStateFlow()
+
+    private val _chatHeadsUp = MutableStateFlow<ChatHeadsUp?>(null)
+    val chatHeadsUp: StateFlow<ChatHeadsUp?> = _chatHeadsUp.asStateFlow()
+
     private var chatPollJob: Job? = null
     private var typingIdleJob: Job? = null
+    private var incidentWatchJob: Job? = null
     private var typingActive = false
+    private var socketConnected = false
+    private var globalSocketStarted = false
+    /** lastMessageAt fingerprint per incident — poll fallback for preview */
+    private var lastSeenActivity: Map<String, String> = emptyMap()
+    private var lastHeadsUpMessageId: String? = null
 
     private companion object {
         const val TYPING_IDLE_MS = 1500L
+        const val INCIDENT_WATCH_MS = 4000L
     }
 
     fun consumeToast() {
@@ -62,6 +85,19 @@ class AppViewModel : ViewModel() {
 
     fun showToast(message: String) {
         _toast.value = message
+    }
+
+    fun openChatInDock(incidentId: String) {
+        if (incidentId.isBlank()) return
+        _chatDockFocusIncidentId.value = incidentId
+    }
+
+    fun consumeChatDockFocus() {
+        _chatDockFocusIncidentId.value = null
+    }
+
+    fun consumeChatHeadsUp() {
+        _chatHeadsUp.value = null
     }
 
     fun login(username: String, password: String, onDone: (LoginResult) -> Unit) {
@@ -92,6 +128,7 @@ class AppViewModel : ViewModel() {
                                     loading = false,
                                 )
                             }
+                            registerLocalPushToken(user.userId)
                             LoginResult.Success(user)
                         }
                     }
@@ -111,6 +148,12 @@ class AppViewModel : ViewModel() {
 
     fun logout() {
         stopChatPolling()
+        stopIncidentWatch()
+        stopGlobalSocket()
+        SocketClient.disconnect()
+        _chatHeadsUp.value = null
+        _chatDockFocusIncidentId.value = null
+        lastSeenActivity = emptyMap()
         _session.value = AppSession()
     }
 
@@ -125,6 +168,8 @@ class AppViewModel : ViewModel() {
                 )
             }
             val ok = refreshDevicesInternal()
+            refreshIncidents()
+            startGlobalSocket()
             _session.update { it.copy(loading = false) }
             onDone(ok)
         }
@@ -332,8 +377,16 @@ class AppViewModel : ViewModel() {
             }
             withContext(Dispatchers.IO) {
                 runCatching {
-                    val list = ApiClient.fetchIncidents(zoneId, null)
+                    val list = ApiClient.fetchIncidents(zoneId, userId)
                     _session.update { it.copy(incidents = list) }
+                    // Seed baseline để poll không bỏ sót tin Web lần đầu
+                    if (lastSeenActivity.isEmpty()) {
+                        lastSeenActivity = list.associate { inc ->
+                            inc.incidentId to listOfNotNull(
+                                inc.lastMessageAt, inc.lastActivityAt, inc.lastMessage,
+                            ).joinToString("|")
+                        }
+                    }
                 }.onFailure { showToast(it.message ?: "Không tải được sự cố") }
             }
             onDone()
@@ -344,9 +397,22 @@ class AppViewModel : ViewModel() {
         viewModelScope.launch {
             _session.update { it.copy(activeIncidentId = incidentId, chatMessages = emptyList()) }
             _peerTyping.value = null
+            startGlobalSocket()
             refreshMessagesInternal(incidentId)
-            startChatPolling(incidentId)
             joinTypingRoom(incidentId)
+            // Mark read → badge unread giảm
+            val userId = _session.value.user?.userId
+            if (userId != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { ApiClient.markChatRead(userId, incidentId) }
+                }
+                refreshIncidents()
+            }
+            if (socketConnected || SocketClient.isConnected()) {
+                stopChatPolling()
+            } else {
+                startChatPolling(incidentId)
+            }
             onDone()
         }
     }
@@ -400,7 +466,7 @@ class AppViewModel : ViewModel() {
                     val msg = ApiClient.sendTabletMessage(incidentId, userId, body, sourceLang)
                     _session.update { it.copy(chatMessages = it.chatMessages + msg) }
                     runCatching {
-                        val list = ApiClient.fetchIncidents(s.selectedZoneId, null)
+                        val list = ApiClient.fetchIncidents(s.selectedZoneId, s.user?.userId)
                         _session.update { sess -> sess.copy(incidents = list) }
                     }
                     true
@@ -533,6 +599,10 @@ class AppViewModel : ViewModel() {
         chatPollJob = viewModelScope.launch {
             while (isActive) {
                 delay(4000)
+                if (socketConnected || SocketClient.isConnected()) {
+                    stopChatPolling()
+                    break
+                }
                 refreshMessagesInternal(incidentId)
             }
         }
@@ -541,6 +611,176 @@ class AppViewModel : ViewModel() {
     private fun stopChatPolling() {
         chatPollJob?.cancel()
         chatPollJob = null
+    }
+
+    private fun registerLocalPushToken(userId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val ctx = getApplication<Application>()
+                ChatNotificationHelper.ensureChannel(ctx)
+                val token = ChatNotificationHelper.localDeviceToken(ctx)
+                ApiClient.registerPushToken(userId, "android", token)
+            }
+        }
+    }
+
+    private fun startGlobalSocket() {
+        val zoneId = _session.value.selectedZoneId
+        val userId = _session.value.user?.userId
+        if (!globalSocketStarted) {
+            globalSocketStarted = true
+            SocketClient.setConnectListener { connected ->
+                socketConnected = connected
+                if (connected) {
+                    val z = _session.value.selectedZoneId
+                    val u = _session.value.user?.userId
+                    if (z != null) SocketClient.joinZone(z, u)
+                    if (u != null) SocketClient.joinUser(u)
+                    val activeId = _session.value.activeIncidentId
+                    if (activeId != null) stopChatPolling()
+                }
+            }
+            SocketClient.setMessageListener { event -> handleRealtimeMessage(event) }
+            SocketClient.setConversationListener { event ->
+                viewModelScope.launch { refreshIncidents() }
+                // Zone also gets conversation:updated — use for preview if message present
+                if (event.message != null) handleRealtimeMessage(event)
+            }
+            SocketClient.setResolvedListener {
+                viewModelScope.launch { refreshIncidents() }
+                val activeId = _session.value.activeIncidentId
+                if (activeId != null && activeId == it.incidentId) {
+                    viewModelScope.launch { refreshMessagesInternal(activeId) }
+                }
+            }
+            SocketClient.connect()
+            startIncidentWatch()
+        }
+        if (zoneId != null) SocketClient.joinZone(zoneId, userId)
+        if (userId != null) SocketClient.joinUser(userId)
+    }
+
+    private fun stopGlobalSocket() {
+        globalSocketStarted = false
+        socketConnected = false
+        stopIncidentWatch()
+        SocketClient.setMessageListener(null)
+        SocketClient.setConversationListener(null)
+        SocketClient.setResolvedListener(null)
+        SocketClient.setConnectListener(null)
+    }
+
+    /** Poll fallback: detect new admin/system lastMessage when socket miss. */
+    private fun startIncidentWatch() {
+        stopIncidentWatch()
+        incidentWatchJob = viewModelScope.launch {
+            while (isActive) {
+                val zoneId = _session.value.selectedZoneId
+                if (zoneId == null) {
+                    delay(INCIDENT_WATCH_MS)
+                    continue
+                }
+                val prev = lastSeenActivity
+                val list = withContext(Dispatchers.IO) {
+                    runCatching { ApiClient.fetchIncidents(zoneId, _session.value.user?.userId) }.getOrNull()
+                }
+                if (list == null) {
+                    delay(INCIDENT_WATCH_MS)
+                    continue
+                }
+                _session.update { it.copy(incidents = list) }
+                val next = mutableMapOf<String, String>()
+                val activeId = _session.value.activeIncidentId
+                for (inc in list) {
+                    val stamp = listOfNotNull(inc.lastMessageAt, inc.lastActivityAt, inc.lastMessage)
+                        .joinToString("|")
+                    next[inc.incidentId] = stamp
+                    if (prev.isEmpty()) continue
+                    if (inc.lastMessage.isNullOrBlank()) continue
+                    if (activeId == inc.incidentId) continue
+                    val old = prev[inc.incidentId]
+                    if (old == null || old != stamp) {
+                        showHeadsUp(
+                            incidentId = inc.incidentId,
+                            title = inc.deviceCode.ifBlank { "Chat sự cố" },
+                            body = inc.lastMessage!!,
+                        )
+                    }
+                }
+                lastSeenActivity = next
+                delay(INCIDENT_WATCH_MS)
+            }
+        }
+    }
+
+    private fun stopIncidentWatch() {
+        incidentWatchJob?.cancel()
+        incidentWatchJob = null
+    }
+
+    private fun showHeadsUp(incidentId: String, title: String, body: String, messageId: String? = null) {
+        // Chỉ bỏ qua nếu cùng messageId và preview vẫn đang hiện — tránh nuốt preview lần sau
+        if (!messageId.isNullOrBlank()) {
+            val current = _chatHeadsUp.value
+            if (messageId == lastHeadsUpMessageId && current != null) return
+            lastHeadsUpMessageId = messageId
+        }
+        _chatHeadsUp.value = ChatHeadsUp(
+            id = UUID.randomUUID().toString(),
+            incidentId = incidentId,
+            title = title,
+            body = body,
+        )
+        ChatNotificationHelper.showChatNotification(
+            getApplication(),
+            incidentId,
+            title,
+            body,
+        )
+    }
+
+    private fun handleRealtimeMessage(event: SocketClient.MessageEvent) {
+        val msg = event.message ?: return
+        val activeId = _session.value.activeIncidentId
+        if (activeId != null && activeId == event.incidentId) {
+            _session.update { sess ->
+                if (sess.chatMessages.any { it.id == msg.id }) sess
+                else sess.copy(chatMessages = sess.chatMessages + msg)
+            }
+            val stamp = listOfNotNull(msg.createdAt, msg.text).joinToString("|")
+            lastSeenActivity = lastSeenActivity + (event.incidentId to stamp)
+            // Đang xem thread → đánh dấu đã đọc
+            val userId = _session.value.user?.userId
+            if (userId != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { ApiClient.markChatRead(userId, event.incidentId) }
+                    refreshIncidents()
+                }
+            }
+            return
+        }
+        // Tablet's own sends are echoed to zone — don't preview those
+        if (msg.sender == "tablet") {
+            viewModelScope.launch { refreshIncidents() }
+            return
+        }
+        // Optimistic unread bump
+        _session.update { sess ->
+            sess.copy(
+                incidents = sess.incidents.map { inc ->
+                    if (inc.incidentId == event.incidentId)
+                        inc.copy(unreadCount = inc.unreadCount + 1)
+                    else inc
+                },
+            )
+        }
+        val title = event.previewSenderName?.ifBlank { null }
+            ?: msg.senderName.ifBlank { "Chat sự cố" }
+        val body = event.previewLastMessage ?: msg.text
+        showHeadsUp(event.incidentId, title, body, messageId = msg.id)
+        val stamp = listOfNotNull(msg.createdAt, msg.text).joinToString("|")
+        lastSeenActivity = lastSeenActivity + (event.incidentId to stamp)
+        viewModelScope.launch { refreshIncidents() }
     }
 
     private suspend fun refreshMessagesInternal(incidentId: String) {
@@ -555,7 +795,7 @@ class AppViewModel : ViewModel() {
                 _session.update { it.copy(chatMessages = msgs) }
                 runCatching {
                     val s = _session.value
-                    val list = ApiClient.fetchIncidents(s.selectedZoneId, null)
+                    val list = ApiClient.fetchIncidents(s.selectedZoneId, s.user?.userId)
                     _session.update { it.copy(incidents = list) }
                 }
             }
@@ -573,6 +813,8 @@ class AppViewModel : ViewModel() {
 
     override fun onCleared() {
         closeIncidentChat()
+        stopIncidentWatch()
+        stopGlobalSocket()
         SocketClient.disconnect()
         super.onCleared()
     }

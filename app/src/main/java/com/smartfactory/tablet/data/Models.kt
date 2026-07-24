@@ -121,6 +121,9 @@ data class IncidentSummary(
     val lastMessage: String?,
     val lastMessageAt: String?,
     val messageCount: Int,
+    val isOpen: Boolean = incidentStatus != "resolved" && isActive,
+    val lastActivityAt: String? = lastMessageAt,
+    val unreadCount: Int = 0,
 )
 
 data class ChatMessage(
