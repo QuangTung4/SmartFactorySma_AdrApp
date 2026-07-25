@@ -19,12 +19,16 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.SettingsBrightness
 import androidx.compose.material.icons.filled.TabletAndroid
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -44,12 +48,14 @@ import com.smartfactory.tablet.session.LoginResult
 import com.smartfactory.tablet.theme.AccentSoft
 import com.smartfactory.tablet.theme.Background
 import com.smartfactory.tablet.theme.Border
+import com.smartfactory.tablet.theme.LocalThemeController
 import com.smartfactory.tablet.theme.Muted
 import com.smartfactory.tablet.theme.OnSurface
 import com.smartfactory.tablet.theme.Primary
 import com.smartfactory.tablet.theme.Success
 import com.smartfactory.tablet.theme.SuccessSoft
 import com.smartfactory.tablet.theme.Surface
+import com.smartfactory.tablet.theme.ThemeMode
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -62,6 +68,7 @@ fun LoginScreen(
     var password by remember { mutableStateOf(MockData.DEMO_PASSWORD) }
     var busy by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
+    val theme = LocalThemeController.current
 
     fun tryLogin() {
         if (busy) return
@@ -87,6 +94,20 @@ fun LoginScreen(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
+        IconButton(
+            onClick = theme.cycle,
+            modifier = Modifier.align(Alignment.TopEnd),
+        ) {
+            Icon(
+                when (theme.mode) {
+                    ThemeMode.Light -> Icons.Default.LightMode
+                    ThemeMode.Dark -> Icons.Default.DarkMode
+                    ThemeMode.System -> Icons.Default.SettingsBrightness
+                },
+                contentDescription = "Đổi giao diện sáng/tối",
+                tint = Primary,
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.92f)

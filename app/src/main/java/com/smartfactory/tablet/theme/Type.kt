@@ -7,21 +7,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Typography gần Web (Roboto / system sans, cùng scale text-sm / text-xs / 10px).
- * Trên Android, SansSerif ≈ Roboto — khớp font-family Web.
+ * Typography khớp DESIGN.md (Roboto / SansSerif ≈ Roboto trên Android).
  */
 val Typography = Typography(
     headlineLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        fontSize = 32.sp,
-        lineHeight = 40.sp,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
     ),
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 32.sp,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -71,11 +70,20 @@ val Typography = Typography(
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
+    /** label-caps — KPI / brand micro */
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.Bold,
         fontSize = 10.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.2.sp,
+        lineHeight = 12.sp,
+        letterSpacing = 0.6.sp,
     ),
+)
+
+/** KPI value — DESIGN.md kpi-value (~30sp bold). */
+val KpiValueStyle = TextStyle(
+    fontFamily = FontFamily.SansSerif,
+    fontWeight = FontWeight.Bold,
+    fontSize = 30.sp,
+    lineHeight = 30.sp,
 )
