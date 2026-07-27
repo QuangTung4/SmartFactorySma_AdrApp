@@ -64,7 +64,7 @@ fun LoginScreen(
     onSuccess: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
-    var username by remember { mutableStateOf("tablet1") }
+    var username by remember { mutableStateOf("worker1") }
     var password by remember { mutableStateOf(MockData.DEMO_PASSWORD) }
     var busy by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
@@ -81,7 +81,7 @@ fun LoginScreen(
                     onSuccess()
                 }
                 LoginResult.InvalidCredentials -> onMessage("Sai username hoặc mật khẩu")
-                LoginResult.AdminNotAllowed -> onMessage("Tài khoản admin chỉ dùng trên Web Quản lý")
+                LoginResult.AdminNotAllowed -> onMessage("Tài khoản quản lý/CEO chỉ dùng trên Web")
                 is LoginResult.Error -> onMessage(r.message)
             }
         }
@@ -155,7 +155,7 @@ fun LoginScreen(
             }
 
             Text(
-                "Tablet công nhân",
+                "Công nhân / Bộ phận check",
                 style = MaterialTheme.typography.headlineMedium,
                 color = OnSurface,
             )

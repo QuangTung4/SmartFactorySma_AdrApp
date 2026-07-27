@@ -1,6 +1,16 @@
 package com.smartfactory.tablet.data
 
-enum class UserType { Admin, Tablet }
+enum class UserType { Worker, Checker, Manager, Ceo }
+
+fun UserType.isShopFloor(): Boolean = this == UserType.Worker || this == UserType.Checker
+
+fun parseUserType(raw: String?): UserType = when (raw?.lowercase()) {
+    "checker" -> UserType.Checker
+    "manager" -> UserType.Manager
+    "ceo", "admin" -> UserType.Ceo
+    "worker", "tablet" -> UserType.Worker
+    else -> UserType.Worker
+}
 
 enum class DeviceWorkStatus { Todo, Draft, Submitted, Missed }
 
@@ -129,7 +139,7 @@ data class IncidentSummary(
 data class ChatMessage(
     val id: String,
     val text: String,
-    /** admin | tablet | system */
+    /** admin | tablet | worker | checker | ceo | manager | system */
     val sender: String,
     val senderName: String,
     val createdAt: String?,
@@ -137,6 +147,8 @@ data class ChatMessage(
     val sourceLang: String? = null,
     /** Cached translations from MessageTranslations (vi/en/ko) — same as Web. */
     val translations: Map<String, String> = emptyMap(),
+    val messageType: String = "text",
+    val mediaUrl: String? = null,
 )
 
 /** Peer typing indicator from Socket.IO (same contract as Web). */

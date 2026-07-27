@@ -2,9 +2,11 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import path from "path";
+import fs from "fs";
 import { fileURLToPath } from "url";
 import http from "http";
 import bcrypt from "bcryptjs";
+import multer from "multer";
 import { getPool, healthCheck, sql } from "./db.js";
 import {
   attachChatSocket,
@@ -23,6 +25,14 @@ import {
   markConversationRead,
   unreadByConversation,
 } from "./chat-read.js";
+import {
+  checkPassForRole,
+  isAndroidRole,
+  isWebRole,
+  normalizeUserType,
+  permissionTier,
+  USER_TYPES,
+} from "./roles.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
@@ -31,8 +41,42 @@ const app = express();
 const httpServer = http.createServer(app);
 const PORT = Number(process.env.PORT || 3001);
 
+const uploadsRoot = path.join(__dirname, "..", "uploads");
+const chatUploadsDir = path.join(uploadsRoot, "chat");
+fs.mkdirSync(chatUploadsDir, { recursive: true });
+
+const chatUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, chatUploadsDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || "").toLowerCase() || ".jpg";
+      const safe = [".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg";
+      cb(null, `chat_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safe}`);
+    },
+  }),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = /^image\/(jpeg|png|webp)$/i.test(file.mimetype || "");
+    cb(ok ? null : new Error("Chỉ chấp nhận JPEG/PNG/WebP"), ok);
+  },
+});
+
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
+app.use("/uploads", express.static(uploadsRoot));
+
+app.post("/api/chat/upload", (req, res) => {
+  chatUpload.single("image")(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.message || "Upload thất bại" });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: "Thiếu file image" });
+    }
+    const url = `/uploads/chat/${req.file.filename}`;
+    res.status(201).json({ url, mediaUrl: url });
+  });
+});
 
 function timeToHm(value) {
   if (!value) return null;
@@ -212,11 +256,13 @@ app.post("/api/auth/login", async (req, res) => {
 
     const assignedZones = zonesRs.recordset;
     const firstZone = assignedZones[0] || null;
+    const userType = normalizeUserType(row.UserType);
 
     res.json({
       userId: row.UserId,
       username: row.Username,
-      userType: row.UserType,
+      userType,
+      permissionTier: permissionTier(userType),
       zoneId: firstZone?.id ?? null,
       zoneCode: firstZone?.code ?? null,
       zoneName: firstZone?.name ?? null,
@@ -237,11 +283,23 @@ app.get("/api/zones", async (req, res) => {
     let query;
     if (userId) {
       request.input("userId", sql.Int, userId);
-      query = `SELECT z.ZoneId AS id, z.ZoneCode AS code, z.ZoneName AS name
-         FROM dbo.Zones z
-         INNER JOIN dbo.UserZoneAssignments a ON a.ZoneId = z.ZoneId
-         WHERE a.UserId = @userId
-         ORDER BY z.ZoneId`;
+      const ut = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
+      const userType = normalizeUserType(ut.recordset[0]?.UserType);
+      // Checker + CEO: mọi zone. Worker/Manager: assignment.
+      if (userType === USER_TYPES.CHECKER || userType === USER_TYPES.CEO) {
+        query = `SELECT ZoneId AS id, ZoneCode AS code, ZoneName AS name
+           FROM dbo.Zones
+           ORDER BY ZoneId`;
+      } else {
+        query = `SELECT z.ZoneId AS id, z.ZoneCode AS code, z.ZoneName AS name
+           FROM dbo.Zones z
+           INNER JOIN dbo.UserZoneAssignments a ON a.ZoneId = z.ZoneId
+           WHERE a.UserId = @userId
+           ORDER BY z.ZoneId`;
+      }
     } else {
       query = `SELECT ZoneId AS id, ZoneCode AS code, ZoneName AS name
          FROM dbo.Zones
@@ -303,22 +361,36 @@ app.get("/api/zones/:zoneId/machines", async (req, res) => {
     const zoneId = Number(req.params.zoneId);
     const date = String(req.query.date || todayIso());
     const userId = Number(req.query.userId || 0);
+    const checkPass = String(req.query.checkPass || "worker").trim() || "worker";
     const pool = await getPool();
     const request = pool
       .request()
       .input("zoneId", sql.Int, zoneId)
-      .input("date", sql.Date, date);
+      .input("date", sql.Date, date)
+      .input("checkPass", sql.VarChar(20), checkPass);
 
     let whereExtra = "";
+    let userType = null;
     if (userId) {
       request.input("userId", sql.Int, userId);
-      whereExtra = ` AND EXISTS (
-        SELECT 1 FROM dbo.UserMachineAssignments uma
-        WHERE uma.MachineId = m.MachineId AND uma.UserId = @userId
-      )`;
+      const ut = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
+      userType = normalizeUserType(ut.recordset[0]?.UserType);
+      if (userType === USER_TYPES.WORKER) {
+        whereExtra = ` AND EXISTS (
+          SELECT 1 FROM dbo.UserMachineAssignments uma
+          WHERE uma.MachineId = m.MachineId AND uma.UserId = @userId
+        )`;
+      }
     }
 
-    const r = await request.query(
+    const pass = userType === USER_TYPES.CHECKER ? "checker" : checkPass;
+
+    const r = await request
+      .input("pass", sql.VarChar(20), pass)
+      .query(
       `SELECT m.MachineId AS id,
               m.MachineCode AS code,
               m.MachineName AS name,
@@ -328,11 +400,18 @@ app.get("/api/zones/:zoneId/machines", async (req, res) => {
               m.CurrentStatus AS machineStatus,
               dc.CheckStatus AS checkStatus,
               dc.CheckedBy AS checkedBy,
-              dc.SubmittedAt AS submittedAt
+              dc.SubmittedAt AS submittedAt,
+              dc.CheckPass AS checkPass,
+              dcw.CheckStatus AS workerCheckStatus,
+              dcc.CheckStatus AS checkerCheckStatus
        FROM dbo.Machines m
        INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
        LEFT JOIN dbo.DailyChecks dc
-         ON dc.MachineId = m.MachineId AND dc.CheckDate = @date
+         ON dc.MachineId = m.MachineId AND dc.CheckDate = @date AND dc.CheckPass = @pass
+       LEFT JOIN dbo.DailyChecks dcw
+         ON dcw.MachineId = m.MachineId AND dcw.CheckDate = @date AND dcw.CheckPass = 'worker'
+       LEFT JOIN dbo.DailyChecks dcc
+         ON dcc.MachineId = m.MachineId AND dcc.CheckDate = @date AND dcc.CheckPass = 'checker'
        WHERE m.ZoneId = @zoneId${whereExtra}
        ORDER BY m.MachineCode`,
     );
@@ -351,6 +430,9 @@ app.get("/api/zones/:zoneId/machines", async (req, res) => {
         machineStatus: row.machineStatus,
         workStatus,
         checkStatus: row.checkStatus,
+        checkPass: row.checkPass || pass,
+        workerCheckStatus: row.workerCheckStatus || null,
+        checkerCheckStatus: row.checkerCheckStatus || null,
         checkedBy: row.checkedBy,
         lastCheck: row.submittedAt
           ? new Date(row.submittedAt).toISOString().slice(11, 16)
@@ -390,8 +472,32 @@ app.post("/api/checks", async (req, res) => {
     const pool = await getPool();
     const date = todayIso();
 
-    // Tablet chỉ được check máy trong phạm vi gán
+    let userType = null;
     if (userId) {
+      const userTypeRs = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
+      userType = normalizeUserType(userTypeRs.recordset[0]?.UserType);
+    }
+
+    const checkPass =
+      String(req.body?.checkPass || "").trim() || checkPassForRole(userType) || "worker";
+    if (checkPass !== "worker" && checkPass !== "checker") {
+      return res.status(400).json({ error: "checkPass phải là worker hoặc checker" });
+    }
+    if (userType === USER_TYPES.WORKER && checkPass !== "worker") {
+      return res.status(403).json({ error: "Công nhân chỉ nộp phiếu lần 1 (worker)" });
+    }
+    if (userType === USER_TYPES.CHECKER && checkPass !== "checker") {
+      return res.status(403).json({ error: "Bộ phận check chỉ nộp phiếu lần 2 (checker)" });
+    }
+    if (userType && !isAndroidRole(userType)) {
+      return res.status(403).json({ error: "Chỉ worker/checker được nộp DailyCheck từ tablet" });
+    }
+
+    // Worker: chỉ máy trong phạm vi gán. Checker: mọi máy.
+    if (userId && userType === USER_TYPES.WORKER) {
       const scope = await pool
         .request()
         .input("userId", sql.Int, userId)
@@ -401,13 +507,8 @@ app.post("/api/checks", async (req, res) => {
            FROM dbo.UserMachineAssignments
            WHERE UserId = @userId AND MachineId = @machineId`,
         );
-      const userType = await pool
-        .request()
-        .input("userId", sql.Int, userId)
-        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
-      const type = userType.recordset[0]?.UserType;
-      if (type === "tablet" && !scope.recordset.length) {
-        return res.status(403).json({ error: "Máy không thuộc phạm vi tablet này" });
+      if (!scope.recordset.length) {
+        return res.status(403).json({ error: "Máy không thuộc phạm vi công nhân này" });
       }
     }
 
@@ -429,15 +530,17 @@ app.post("/api/checks", async (req, res) => {
       .request()
       .input("machineId", sql.Int, machineId)
       .input("date", sql.Date, date)
+      .input("checkPass", sql.VarChar(20), checkPass)
       .query(
-        `SELECT CheckId, CheckStatus FROM dbo.DailyChecks
-         WHERE MachineId = @machineId AND CheckDate = @date`,
+        `SELECT CheckId, CheckStatus, CheckPass FROM dbo.DailyChecks
+         WHERE MachineId = @machineId AND CheckDate = @date AND CheckPass = @checkPass`,
       );
     if (existing.recordset.length) {
       return res.status(409).json({
-        error: "Thiết bị đã có DailyCheck hôm nay",
+        error: "Thiết bị đã có DailyCheck hôm nay cho lần kiểm này",
         checkId: existing.recordset[0].CheckId,
         checkStatus: existing.recordset[0].CheckStatus,
+        checkPass: existing.recordset[0].CheckPass,
       });
     }
 
@@ -452,11 +555,12 @@ app.post("/api/checks", async (req, res) => {
         .input("employeeId", sql.Int, userId || null)
         .input("checkedBy", sql.NVarChar(100), String(checkedBy).trim())
         .input("status", sql.VarChar(10), status)
+        .input("checkPass", sql.VarChar(20), checkPass)
         .query(
           `INSERT INTO dbo.DailyChecks
-             (CheckDate, ShiftId, MachineId, EmployeeId, CheckedBy, CheckStatus, SubmittedAt)
+             (CheckDate, ShiftId, MachineId, EmployeeId, CheckedBy, CheckStatus, CheckPass, SubmittedAt)
            OUTPUT INSERTED.CheckId
-           VALUES (@date, @shiftId, @machineId, @employeeId, @checkedBy, @status, GETDATE())`,
+           VALUES (@date, @shiftId, @machineId, @employeeId, @checkedBy, @status, @checkPass, GETDATE())`,
         );
       const checkId = inserted.recordset[0].CheckId;
 
@@ -485,9 +589,9 @@ app.post("/api/checks", async (req, res) => {
         const conv = await new sql.Request(tx)
           .input("incidentId", sql.BigInt, incidentId)
           .query(
-            `INSERT INTO dbo.Conversations (IncidentId, IsActive)
+            `INSERT INTO dbo.Conversations (IncidentId, IsActive, ConversationKind)
              OUTPUT INSERTED.ConversationId
-             VALUES (@incidentId, 1)`,
+             VALUES (@incidentId, 1, 'incident')`,
           );
         const conversationId = conv.recordset[0].ConversationId;
         if (userId) {
@@ -499,23 +603,48 @@ app.post("/api/checks", async (req, res) => {
                VALUES (@conversationId, @userId)`,
             );
         }
-        // Admin luôn tham gia phòng chat để Web ↔ Tablet cùng thread
-        const adminRow = await new sql.Request(tx).query(
-          `SELECT TOP 1 UserId FROM dbo.Users WHERE UserType = 'admin' AND IsActive = 1`,
-        );
-        const adminId = adminRow.recordset[0]?.UserId;
-        if (adminId) {
-          await new sql.Request(tx)
-            .input("conversationId", sql.BigInt, conversationId)
-            .input("userId", sql.Int, adminId)
+
+        // Chat matrix: worker NG → zone managers; checker NG → CEO only
+        if (checkPass === "checker") {
+          const ceoRows = await new sql.Request(tx).query(
+            `SELECT UserId FROM dbo.Users WHERE UserType = 'ceo' AND IsActive = 1`,
+          );
+          for (const row of ceoRows.recordset) {
+            await new sql.Request(tx)
+              .input("conversationId", sql.BigInt, conversationId)
+              .input("userId", sql.Int, row.UserId)
+              .query(
+                `IF NOT EXISTS (
+                   SELECT 1 FROM dbo.ConversationParticipants
+                   WHERE ConversationId = @conversationId AND UserId = @userId
+                 )
+                 INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
+                 VALUES (@conversationId, @userId)`,
+              );
+          }
+        } else {
+          const mgrRows = await new sql.Request(tx)
+            .input("machineId", sql.Int, machineId)
             .query(
-              `IF NOT EXISTS (
-                 SELECT 1 FROM dbo.ConversationParticipants
-                 WHERE ConversationId = @conversationId AND UserId = @userId
-               )
-               INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
-               VALUES (@conversationId, @userId)`,
+              `SELECT DISTINCT u.UserId
+               FROM dbo.Users u
+               INNER JOIN dbo.UserZoneAssignments uza ON uza.UserId = u.UserId
+               INNER JOIN dbo.Machines m ON m.ZoneId = uza.ZoneId
+               WHERE u.UserType = 'manager' AND u.IsActive = 1 AND m.MachineId = @machineId`,
             );
+          for (const row of mgrRows.recordset) {
+            await new sql.Request(tx)
+              .input("conversationId", sql.BigInt, conversationId)
+              .input("userId", sql.Int, row.UserId)
+              .query(
+                `IF NOT EXISTS (
+                   SELECT 1 FROM dbo.ConversationParticipants
+                   WHERE ConversationId = @conversationId AND UserId = @userId
+                 )
+                 INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
+                 VALUES (@conversationId, @userId)`,
+              );
+          }
         }
       } else {
         await new sql.Request(tx)
@@ -526,7 +655,7 @@ app.post("/api/checks", async (req, res) => {
       }
 
       await tx.commit();
-      res.status(201).json({ checkId, incidentId, status, checkDate: date });
+      res.status(201).json({ checkId, incidentId, status, checkDate: date, checkPass });
     } catch (e) {
       await tx.rollback();
       throw e;
@@ -697,6 +826,7 @@ app.get("/api/tablet/incidents/:id/messages", async (req, res) => {
         `SELECT m.MessageId AS id,
                 m.MessageText AS text,
                 m.MessageType AS messageType,
+                m.MediaUrl AS mediaUrl,
                 m.SourceLang AS sourceLang,
                 m.CreatedAt AS createdAt,
                 u.UserId AS senderId,
@@ -729,6 +859,8 @@ app.get("/api/tablet/incidents/:id/messages", async (req, res) => {
       r.recordset.map((row) => ({
         id: String(row.id),
         text: row.text,
+        messageType: row.messageType || "text",
+        mediaUrl: row.mediaUrl || null,
         sourceLang: row.sourceLang || null,
         sender: row.messageType === "system" ? "system" : row.sender,
         senderName: row.senderName,
@@ -747,7 +879,6 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
     const incidentId = Number(req.params.id);
     const text = String(req.body?.text || "").trim();
     const senderUserId = Number(req.body?.userId || 0);
-    if (!text) return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
     if (!senderUserId) {
       return res.status(400).json({ error: "Tablet phải gửi kèm userId" });
     }
@@ -761,8 +892,20 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
       );
     const u = user.recordset[0];
     if (!u || !u.IsActive) return res.status(401).json({ error: "User không hợp lệ" });
-    if (u.UserType !== "tablet") {
-      return res.status(403).json({ error: "Chỉ tài khoản tablet được gửi qua API này" });
+    if (u.UserType !== "worker" && u.UserType !== "checker" && u.UserType !== "tablet") {
+      return res.status(403).json({ error: "Chỉ tài khoản worker/checker được gửi qua API này" });
+    }
+
+    const messageType = String(req.body?.messageType || "text").toLowerCase();
+    const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).slice(0, 500) : null;
+    if (messageType === "image" && !mediaUrl) {
+      return res.status(400).json({ error: "Tin ảnh cần mediaUrl" });
+    }
+    if (messageType !== "text" && messageType !== "image") {
+      return res.status(400).json({ error: "messageType phải là text hoặc image" });
+    }
+    if (messageType === "text" && !text) {
+      return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
     }
 
     const conv = await pool
@@ -794,17 +937,19 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
          VALUES (@conversationId, @userId)`,
       );
 
-    const sourceLang = resolveSourceLang(req.body?.sourceLang, text);
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, text || "vi");
     const inserted = await pool
       .request()
       .input("conversationId", sql.BigInt, row.ConversationId)
       .input("userId", sql.Int, senderUserId)
-      .input("text", sql.NVarChar(sql.MAX), text)
+      .input("text", sql.NVarChar(sql.MAX), text || (messageType === "image" ? "[image]" : ""))
+      .input("messageType", sql.VarChar(20), messageType)
+      .input("mediaUrl", sql.NVarChar(500), mediaUrl)
       .input("sourceLang", sql.VarChar(5), sourceLang)
       .query(
-        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
-         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang
-         VALUES (@conversationId, @userId, @text, 'text', @sourceLang, GETDATE())`,
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, MediaUrl, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang, INSERTED.MediaUrl, INSERTED.MessageType
+         VALUES (@conversationId, @userId, @text, @messageType, @mediaUrl, @sourceLang, GETDATE())`,
       );
 
     const msg = inserted.recordset[0];
@@ -832,10 +977,12 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
     const zoneId = meta.recordset[0]?.zoneId;
     const messagePayload = {
       id: String(msg.MessageId),
-      text,
+      text: text || (messageType === "image" ? "[image]" : ""),
       sourceLang: msg.SourceLang || sourceLang,
-      sender: "tablet",
+      sender: normalizeUserType(u.UserType) === "checker" ? "checker" : "worker",
       senderName: u.Username,
+      messageType,
+      mediaUrl: msg.MediaUrl || mediaUrl,
       createdAt: new Date(msg.CreatedAt).toISOString(),
       translations: {},
     };
@@ -845,10 +992,10 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
       zoneId,
       message: messagePayload,
       preview: {
-        lastMessage: text,
+        lastMessage: messageType === "image" ? "[ảnh]" : text,
         lastMessageAt: messagePayload.createdAt,
         lastActivityAt: messagePayload.createdAt,
-        sender: "tablet",
+        sender: messagePayload.sender,
         senderName: u.Username,
       },
     });
@@ -859,7 +1006,7 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
           userIds: recipients.map((r) => r.userId),
           excludeUserId: senderUserId,
           title: `Chat · ${u.Username}`,
-          body: text.slice(0, 120),
+          body: (messageType === "image" ? "[ảnh]" : text).slice(0, 120),
           data: {
             type: "chat",
             incidentId: String(incidentId),
@@ -1230,13 +1377,40 @@ app.get("/api/manager/incidents", async (req, res) => {
     const pool = await getPool();
     const dateRaw = String(req.query.date || "").trim().slice(0, 10);
     const hasDate = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw);
+    const userId = Number(req.query.userId || 0);
 
     const request = pool.request();
-    let where = "";
+    const whereParts = [];
     if (hasDate) {
       request.input("date", sql.Date, dateRaw);
-      where = "WHERE dc.CheckDate = @date";
+      whereParts.push("dc.CheckDate = @date");
     }
+
+    let userType = null;
+    if (userId) {
+      request.input("userId", sql.Int, userId);
+      const ut = await pool
+        .request()
+        .input("userId", sql.Int, userId)
+        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
+      userType = normalizeUserType(ut.recordset[0]?.UserType);
+    }
+
+    // Manager: only worker-pass incidents in assigned zones. CEO: all.
+    if (userType === USER_TYPES.MANAGER) {
+      whereParts.push("dc.CheckPass = 'worker'");
+      whereParts.push(`EXISTS (
+        SELECT 1 FROM dbo.UserZoneAssignments uza
+        WHERE uza.UserId = @userId AND uza.ZoneId = m.ZoneId
+      )`);
+    } else if (userType === USER_TYPES.CEO) {
+      // CEO sees both passes
+    } else {
+      // Default legacy: worker pass only (safe for unknown)
+      whereParts.push("ISNULL(dc.CheckPass, 'worker') = 'worker'");
+    }
+
+    const where = whereParts.length ? `WHERE ${whereParts.join(" AND ")}` : "";
 
     const r = await request.query(
       `SELECT ti.IncidentId AS incidentId,
@@ -1247,6 +1421,7 @@ app.get("/api/manager/incidents", async (req, res) => {
               z.ZoneCode AS zoneCode,
               z.ZoneName AS zoneName,
               dc.CheckStatus AS status,
+              dc.CheckPass AS checkPass,
               ti.ErrorDescription AS reason,
               ti.IncidentImageUrl AS imageUrl,
               dc.CheckedBy AS checkedBy,
@@ -1395,6 +1570,7 @@ app.get("/api/manager/incidents/:id/messages", async (req, res) => {
         `SELECT m.MessageId AS id,
                 m.MessageText AS text,
                 m.MessageType AS messageType,
+                m.MediaUrl AS mediaUrl,
                 m.SourceLang AS sourceLang,
                 m.CreatedAt AS createdAt,
                 u.UserId AS senderId,
@@ -1427,6 +1603,8 @@ app.get("/api/manager/incidents/:id/messages", async (req, res) => {
       r.recordset.map((row) => ({
         id: String(row.id),
         text: row.text,
+        messageType: row.messageType || "text",
+        mediaUrl: row.mediaUrl || null,
         sourceLang: row.sourceLang || null,
         sender: row.messageType === "system" ? "system" : row.sender,
         senderName: row.senderName,
@@ -1445,7 +1623,17 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     const incidentId = Number(req.params.id);
     const text = String(req.body?.text || "").trim();
     const senderUserId = Number(req.body?.userId || 0);
-    if (!text) return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
+    const messageType = String(req.body?.messageType || "text").toLowerCase();
+    const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).slice(0, 500) : null;
+    if (messageType === "image" && !mediaUrl) {
+      return res.status(400).json({ error: "Tin ảnh cần mediaUrl" });
+    }
+    if (messageType !== "text" && messageType !== "image") {
+      return res.status(400).json({ error: "messageType phải là text hoặc image" });
+    }
+    if (messageType === "text" && !text) {
+      return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
+    }
 
     const pool = await getPool();
     const conv = await pool
@@ -1467,22 +1655,27 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     if (!userId) {
       const admin = await pool
         .request()
-        .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE UserType = 'admin' AND IsActive = 1`);
+        .query(
+          `SELECT TOP 1 UserId FROM dbo.Users WHERE UserType IN ('ceo','manager','admin') AND IsActive = 1 ORDER BY CASE UserType WHEN 'ceo' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END`,
+        );
       userId = admin.recordset[0]?.UserId;
     }
     if (!userId) return res.status(400).json({ error: "Thiếu userId người gửi" });
 
-    const sourceLang = resolveSourceLang(req.body?.sourceLang, text);
+    const displayText = text || (messageType === "image" ? "[image]" : "");
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, displayText);
     const inserted = await pool
       .request()
       .input("conversationId", sql.BigInt, row.ConversationId)
       .input("userId", sql.Int, userId)
-      .input("text", sql.NVarChar(sql.MAX), text)
+      .input("text", sql.NVarChar(sql.MAX), displayText)
+      .input("messageType", sql.VarChar(20), messageType)
+      .input("mediaUrl", sql.NVarChar(500), mediaUrl)
       .input("sourceLang", sql.VarChar(5), sourceLang)
       .query(
-        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
-         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang
-         VALUES (@conversationId, @userId, @text, 'text', @sourceLang, GETDATE())`,
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, MediaUrl, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang, INSERTED.MediaUrl, INSERTED.MessageType
+         VALUES (@conversationId, @userId, @text, @messageType, @mediaUrl, @sourceLang, GETDATE())`,
       );
 
     const msg = inserted.recordset[0];
@@ -1513,7 +1706,9 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     const zoneId = meta.recordset[0]?.zoneId;
     const messagePayload = {
       id: String(msg.MessageId),
-      text,
+      text: displayText,
+      messageType: msg.MessageType || messageType,
+      mediaUrl: msg.MediaUrl || mediaUrl,
       sourceLang: msg.SourceLang || sourceLang,
       sender: user.recordset[0]?.UserType || "admin",
       senderName: user.recordset[0]?.Username || "admin",
@@ -1526,7 +1721,7 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       zoneId,
       message: messagePayload,
       preview: {
-        lastMessage: text,
+        lastMessage: messageType === "image" ? "[ảnh]" : displayText,
         lastMessageAt: messagePayload.createdAt,
         lastActivityAt: messagePayload.createdAt,
         sender: messagePayload.sender,
@@ -1540,7 +1735,7 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
           userIds: recipients.map((r) => r.userId),
           excludeUserId: userId,
           title: `Chat · ${messagePayload.senderName}`,
-          body: text.slice(0, 120),
+          body: (messageType === "image" ? "[ảnh]" : displayText).slice(0, 120),
           data: {
             type: "chat",
             incidentId: String(incidentId),

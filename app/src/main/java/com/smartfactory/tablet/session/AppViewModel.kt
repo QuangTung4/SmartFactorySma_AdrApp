@@ -17,6 +17,7 @@ import com.smartfactory.tablet.data.PeerTyping
 import com.smartfactory.tablet.data.SocketClient
 import com.smartfactory.tablet.data.UserType
 import com.smartfactory.tablet.data.Zone
+import com.smartfactory.tablet.data.isShopFloor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -107,7 +109,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     val user = ApiClient.login(username, password)
                     when {
-                        user.userType != UserType.Tablet -> LoginResult.AdminNotAllowed
+                        !user.userType.isShopFloor() -> LoginResult.AdminNotAllowed
                         else -> {
                             val zones = ApiClient.fetchZones(user.userId)
                             val shift = ApiClient.fetchCurrentShift()
@@ -479,6 +481,55 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun sendChatImage(jpegBytes: ByteArray, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val s = _session.value
+            val incidentId = s.activeIncidentId
+            val userId = s.user?.userId
+            if (incidentId == null || userId == null || jpegBytes.isEmpty()) {
+                onDone(false)
+                return@launch
+            }
+            val incident = s.incidents.find { it.incidentId == incidentId }
+            if (incident?.chatLocked == true) {
+                showToast("Phòng chat đã khóa")
+                onDone(false)
+                return@launch
+            }
+            stopTyping(incidentId)
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val tmp = File.createTempFile("chat_img_", ".jpg")
+                    try {
+                        tmp.writeBytes(jpegBytes)
+                        val mediaUrl = ApiClient.uploadChatImage(tmp)
+                        val sourceLang = s.uiLocale.ifBlank { "vi" }
+                        val msg = ApiClient.sendTabletMessage(
+                            incidentId = incidentId,
+                            userId = userId,
+                            text = "[ảnh]",
+                            sourceLang = sourceLang,
+                            messageType = "image",
+                            mediaUrl = mediaUrl,
+                        )
+                        _session.update { it.copy(chatMessages = it.chatMessages + msg) }
+                        runCatching {
+                            val list = ApiClient.fetchIncidents(s.selectedZoneId, s.user?.userId)
+                            _session.update { sess -> sess.copy(incidents = list) }
+                        }
+                        true
+                    } finally {
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    showToast(e.message ?: "Gửi ảnh thất bại")
+                    false
+                }
+            }
+            onDone(ok)
+        }
+    }
+
     /** Same translate pipeline as Web: glossary + MyMemory → MessageTranslations. */
     fun translateChatMessage(messageId: String, targetLang: String, onDone: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
@@ -533,7 +584,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return Triple(
             u?.userId,
             u?.username.orEmpty(),
-            if (u?.userType == UserType.Admin) "admin" else "tablet",
+            if (u?.userType == UserType.Manager || u?.userType == UserType.Ceo) "manager" else if (u?.userType == UserType.Checker) "checker" else "worker",
         )
     }
 
@@ -760,7 +811,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Tablet's own sends are echoed to zone — don't preview those
-        if (msg.sender == "tablet") {
+        if (msg.sender in setOf("tablet", "worker", "checker")) {
             viewModelScope.launch { refreshIncidents() }
             return
         }

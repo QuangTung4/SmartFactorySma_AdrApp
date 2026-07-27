@@ -17,3 +17,8 @@ hs_err_pid*.log
 server/node_modules/
 server/.env
 server/*.log
+
+# Local runtime / backups
+server/uploads/
+database/backups/
+

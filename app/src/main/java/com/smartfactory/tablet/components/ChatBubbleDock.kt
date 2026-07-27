@@ -33,7 +33,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,8 +66,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import coil.compose.AsyncImage
+import com.smartfactory.tablet.data.ApiClient
+import java.io.ByteArrayOutputStream
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -116,11 +131,35 @@ fun ChatBubbleDock(
     var query by remember { mutableStateOf("") }
     var activeIncidentId by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
+    var annotateBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var viewMediaUrl by remember { mutableStateOf<String?>(null) }
+    var sendingImage by remember { mutableStateOf(false) }
     val langByMsg = remember { mutableStateMapOf<String, ChatLang>() }
     val translatingId by viewModel.translatingMessageId.collectAsStateWithLifecycle()
     val peerTyping by viewModel.peerTyping.collectAsStateWithLifecycle()
     val focusId by viewModel.chatDockFocusIncidentId.collectAsStateWithLifecycle()
     val headsUp by viewModel.chatHeadsUp.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val bmp = runCatching { loadBitmapFromUri(context, uri) }.getOrNull()
+        if (bmp != null) annotateBitmap = bmp
+        else viewModel.showToast("Không đọc được ảnh")
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview(),
+    ) { bmp: Bitmap? ->
+        if (bmp != null) annotateBitmap = bmp
+    }
+
+    val cameraPermission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
+        if (granted) cameraLauncher.launch(null)
+        else viewModel.showToast("Cần quyền camera")
+    }
 
     val openCount = session.incidents.count { it.isOpen }
     val unreadTotal = session.incidents.sumOf { it.unreadCount }
@@ -163,7 +202,6 @@ fun ChatBubbleDock(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize().zIndex(80f)) {
-        val context = LocalContext.current
         val density = LocalDensity.current
         val fabPx = with(density) { 56.dp.toPx() }
         val marginPx = with(density) { 20.dp.toPx() }
@@ -516,6 +554,7 @@ fun ChatBubbleDock(
                                 langByMsg[id] = lang
                                 viewModel.translateChatMessage(id, lang.code)
                             },
+                            onImageClick = { url -> viewMediaUrl = url },
                             modifier = Modifier.weight(1f),
                         )
                         Row(
@@ -526,6 +565,32 @@ fun ChatBubbleDock(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            IconButton(
+                                onClick = {
+                                    if (!locked && !sendingImage) galleryLauncher.launch("image/*")
+                                },
+                                enabled = !locked && !sendingImage,
+                            ) {
+                                Icon(
+                                    Icons.Filled.AddPhotoAlternate,
+                                    contentDescription = "Thư viện",
+                                    tint = if (!locked) Primary else Muted,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (!locked && !sendingImage) {
+                                        cameraPermission.launch(Manifest.permission.CAMERA)
+                                    }
+                                },
+                                enabled = !locked && !sendingImage,
+                            ) {
+                                Icon(
+                                    Icons.Filled.PhotoCamera,
+                                    contentDescription = "Chụp ảnh",
+                                    tint = if (!locked) Primary else Muted,
+                                )
+                            }
                             OutlinedTextField(
                                 value = draft,
                                 onValueChange = {
@@ -557,7 +622,7 @@ fun ChatBubbleDock(
                             // Nút Send kiểu Web (filled primary icon button)
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(48.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(
                                         if (!locked && draft.isNotBlank()) Primary else MutedBg,
@@ -673,6 +738,34 @@ fun ChatBubbleDock(
                 )
             }
         }
+
+        viewMediaUrl?.let { url ->
+            ImageViewerDialog(
+                mediaUrl = url,
+                canEdit = !locked && !sendingImage,
+                onDismiss = { viewMediaUrl = null },
+                onEditBitmap = { bmp ->
+                    viewMediaUrl = null
+                    annotateBitmap = bmp
+                },
+            )
+        }
+
+        annotateBitmap?.let { bmp ->
+            ImageAnnotatorDialog(
+                source = bmp,
+                onDismiss = { annotateBitmap = null },
+                onConfirm = { edited ->
+                    annotateBitmap = null
+                    sendingImage = true
+                    val bytes = ByteArrayOutputStream().use { out ->
+                        edited.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        out.toByteArray()
+                    }
+                    viewModel.sendChatImage(bytes) { sendingImage = false }
+                },
+            )
+        }
     }
 }
 
@@ -785,6 +878,7 @@ private fun DockMessageList(
     translatingId: String?,
     locked: Boolean,
     onPickLang: (String, ChatLang) -> Unit,
+    onImageClick: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -814,6 +908,7 @@ private fun DockMessageList(
                 activeLang = langByMsg[msg.id],
                 translating = translatingId == msg.id,
                 onPickLang = { onPickLang(msg.id, it) },
+                onImageClick = onImageClick,
             )
         }
         if (!locked && peerTyping != null) {
@@ -910,10 +1005,12 @@ private fun DockChatBubble(
     activeLang: ChatLang?,
     translating: Boolean,
     onPickLang: (ChatLang) -> Unit,
+    onImageClick: (String) -> Unit,
 ) {
-    // Góc nhìn tablet: tin mình (tablet) = phải/primary — mirror Web (admin phải).
-    val isMine = msg.sender == "tablet"
+    // Góc nhìn tablet: tin mình (worker/checker/tablet) = phải/primary — mirror Web (admin phải).
+    val isMine = msg.sender in setOf("tablet", "worker", "checker")
     val isSystem = msg.sender == "system"
+    val isImage = msg.messageType == "image" && !msg.mediaUrl.isNullOrBlank()
     val align = when {
         isSystem -> Alignment.CenterHorizontally
         isMine -> Alignment.End
@@ -969,19 +1066,34 @@ private fun DockChatBubble(
                             modifier = Modifier.padding(bottom = 1.dp),
                         )
                     }
-                    Text(
-                        displayText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = fg,
-                        fontStyle = if (isSystem) FontStyle.Italic else FontStyle.Normal,
-                        textAlign = if (isSystem) TextAlign.Center else TextAlign.Start,
-                        // leading-relaxed ≈ 1.4 → ~18–20sp
-                        lineHeight = 18.sp,
-                        modifier = if (isSystem) Modifier.fillMaxWidth() else Modifier,
-                    )
+                    if (isImage) {
+                        AsyncImage(
+                            model = ApiClient.absoluteMediaUrl(msg.mediaUrl),
+                            contentDescription = "Ảnh chat",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    msg.mediaUrl?.let(onImageClick)
+                                },
+                        )
+                    } else {
+                        Text(
+                            displayText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = fg,
+                            fontStyle = if (isSystem) FontStyle.Italic else FontStyle.Normal,
+                            textAlign = if (isSystem) TextAlign.Center else TextAlign.Start,
+                            // leading-relaxed ≈ 1.4 → ~18–20sp
+                            lineHeight = 18.sp,
+                            modifier = if (isSystem) Modifier.fillMaxWidth() else Modifier,
+                        )
+                    }
                 }
             }
-            if (!isSystem) {
+            if (!isSystem && !isImage) {
                 // Tắt min-touch 48dp để hàng "Dịch" không đẩy khoảng cách như Web (text-[10px] mt-0.5)
                 CompositionLocalProvider(
                     LocalMinimumInteractiveComponentSize provides Dp.Unspecified,
@@ -1064,5 +1176,19 @@ private fun DockChatBubble(
                 }
             }
         }
+    }
+}
+
+private fun loadBitmapFromUri(context: android.content.Context, uri: Uri): Bitmap? {
+    return if (Build.VERSION.SDK_INT >= 28) {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+            decoder.isMutableRequired = true
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+    } else {
+        @Suppress("DEPRECATION")
+        MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+            ?.copy(Bitmap.Config.ARGB_8888, true)
     }
 }

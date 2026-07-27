@@ -1,22 +1,39 @@
 /**
- * Seed phạm vi nhà máy: 5 tablet / 10 bộ phận / 50 thiết bị.
- * tablet1→BP1-2/TB1-10 … tablet5→BP9-10/TB41-50; tablet6–10 inactive.
+ * Seed: ceo / manager1-2 / worker1-5 / checker1 + 10 BP / 50 TB.
+ * Legacy admin/tablet* bị inactive.
  */
 import bcrypt from "bcryptjs";
 import { getPool, sql } from "./db.js";
 
 const DEMO_PASSWORD = "123456";
 
-/** Mỗi tablet: 2 BP liền kề, 10 máy (5/BP) */
-const TABLET_SCOPE = [
-  { username: "tablet1", zones: ["BP1", "BP2"], machines: ["TB1", "TB2", "TB3", "TB4", "TB5", "TB6", "TB7", "TB8", "TB9", "TB10"] },
-  { username: "tablet2", zones: ["BP3", "BP4"], machines: ["TB11", "TB12", "TB13", "TB14", "TB15", "TB16", "TB17", "TB18", "TB19", "TB20"] },
-  { username: "tablet3", zones: ["BP5", "BP6"], machines: ["TB21", "TB22", "TB23", "TB24", "TB25", "TB26", "TB27", "TB28", "TB29", "TB30"] },
-  { username: "tablet4", zones: ["BP7", "BP8"], machines: ["TB31", "TB32", "TB33", "TB34", "TB35", "TB36", "TB37", "TB38", "TB39", "TB40"] },
-  { username: "tablet5", zones: ["BP9", "BP10"], machines: ["TB41", "TB42", "TB43", "TB44", "TB45", "TB46", "TB47", "TB48", "TB49", "TB50"] },
+/** Mỗi worker: 2 BP liền kề, 10 máy (5/BP) — giữ layout demo cũ */
+const WORKER_SCOPE = [
+  { username: "worker1", zones: ["BP1", "BP2"], machines: ["TB1", "TB2", "TB3", "TB4", "TB5", "TB6", "TB7", "TB8", "TB9", "TB10"] },
+  { username: "worker2", zones: ["BP3", "BP4"], machines: ["TB11", "TB12", "TB13", "TB14", "TB15", "TB16", "TB17", "TB18", "TB19", "TB20"] },
+  { username: "worker3", zones: ["BP5", "BP6"], machines: ["TB21", "TB22", "TB23", "TB24", "TB25", "TB26", "TB27", "TB28", "TB29", "TB30"] },
+  { username: "worker4", zones: ["BP7", "BP8"], machines: ["TB31", "TB32", "TB33", "TB34", "TB35", "TB36", "TB37", "TB38", "TB39", "TB40"] },
+  { username: "worker5", zones: ["BP9", "BP10"], machines: ["TB41", "TB42", "TB43", "TB44", "TB45", "TB46", "TB47", "TB48", "TB49", "TB50"] },
 ];
 
-const INACTIVE_TABLETS = ["tablet6", "tablet7", "tablet8", "tablet9", "tablet10"];
+const MANAGER_SCOPE = [
+  { username: "manager1", zones: ["BP1", "BP2", "BP3", "BP4", "BP5"] },
+  { username: "manager2", zones: ["BP6", "BP7", "BP8", "BP9", "BP10"] },
+];
+
+const LEGACY_INACTIVE = [
+  "admin",
+  "tablet1",
+  "tablet2",
+  "tablet3",
+  "tablet4",
+  "tablet5",
+  "tablet6",
+  "tablet7",
+  "tablet8",
+  "tablet9",
+  "tablet10",
+];
 
 async function ensureMachineAssignmentsTable(pool) {
   const check = await pool.request().query(`
@@ -171,7 +188,11 @@ async function assignScope(pool, userId, username, zones, machines) {
         `INSERT INTO dbo.UserMachineAssignments (UserId, MachineId) VALUES (@userId, @machineId)`,
       );
   }
-  console.log(`  ${username} -> ${zones.join(",")} / ${machines[0]}…${machines[machines.length - 1]}`);
+  console.log(
+    machines.length
+      ? `  ${username} -> ${zones.join(",")} / ${machines[0]}…${machines[machines.length - 1]}`
+      : `  ${username} -> zones ${zones.join(",")}`,
+  );
 }
 
 async function seedTodayDemo(pool) {
@@ -181,18 +202,18 @@ async function seedTodayDemo(pool) {
   const dayShiftId = dayShift.recordset[0]?.ShiftId;
   if (!dayShiftId) return;
 
-  const admin = await pool
+  const ceo = await pool
     .request()
-    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'admin'`);
-  const t1 = await pool
+    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'ceo'`);
+  const w1 = await pool
     .request()
-    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'tablet1'`);
-  const t2 = await pool
+    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'worker1'`);
+  const w2 = await pool
     .request()
-    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'tablet2'`);
-  const adminId = admin.recordset[0]?.UserId;
-  const t1Id = t1.recordset[0]?.UserId;
-  const t2Id = t2.recordset[0]?.UserId;
+    .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'worker2'`);
+  const ceoId = ceo.recordset[0]?.UserId;
+  const w1Id = w1.recordset[0]?.UserId;
+  const w2Id = w2.recordset[0]?.UserId;
 
   await pool
     .request()
@@ -205,10 +226,10 @@ async function seedTodayDemo(pool) {
     `);
 
   const samples = [
-    { code: "TB1", userId: t1Id, checkedBy: "Nguyễn Văn A", status: "OK" },
-    { code: "TB2", userId: t1Id, checkedBy: "Nguyễn Văn A", status: "NG", reason: "TB2 phát hiện tiếng ồn bất thường / rung mạnh khi chạy thử." },
-    { code: "TB11", userId: t2Id, checkedBy: "Trần Văn B", status: "OK" },
-    { code: "TB12", userId: t2Id, checkedBy: "Trần Văn B", status: "NG", reason: "TB12 đèn báo lỗi HMI nhấp nháy đỏ — nghi ngờ cảm biến." },
+    { code: "TB1", userId: w1Id, checkedBy: "Nguyễn Văn A", status: "OK" },
+    { code: "TB2", userId: w1Id, checkedBy: "Nguyễn Văn A", status: "NG", reason: "TB2 phát hiện tiếng ồn bất thường / rung mạnh khi chạy thử." },
+    { code: "TB11", userId: w2Id, checkedBy: "Trần Văn B", status: "OK" },
+    { code: "TB12", userId: w2Id, checkedBy: "Trần Văn B", status: "NG", reason: "TB12 đèn báo lỗi HMI nhấp nháy đỏ — nghi ngờ cảm biến." },
     { code: "TB3", userId: null, checkedBy: null, status: "MISSING" },
   ];
 
@@ -229,9 +250,9 @@ async function seedTodayDemo(pool) {
       .input("status", sql.VarChar(10), s.status)
       .query(`
         INSERT INTO dbo.DailyChecks
-          (CheckDate, ShiftId, MachineId, EmployeeId, CheckedBy, CheckStatus, SubmittedAt)
+          (CheckDate, ShiftId, MachineId, EmployeeId, CheckedBy, CheckStatus, CheckPass, SubmittedAt)
         OUTPUT INSERTED.CheckId
-        VALUES (CONVERT(date, GETDATE()), @shiftId, @machineId, @employeeId, @checkedBy, @status, DATEADD(MINUTE, -30, GETDATE()))
+        VALUES (CONVERT(date, GETDATE()), @shiftId, @machineId, @employeeId, @checkedBy, @status, 'worker', DATEADD(MINUTE, -30, GETDATE()))
       `);
     const checkId = ins.recordset[0].CheckId;
 
@@ -250,12 +271,17 @@ async function seedTodayDemo(pool) {
         .request()
         .input("incidentId", sql.BigInt, incidentId)
         .query(`
-          INSERT INTO dbo.Conversations (IncidentId, IsActive)
+          INSERT INTO dbo.Conversations (IncidentId, IsActive, ConversationKind)
           OUTPUT INSERTED.ConversationId
-          VALUES (@incidentId, 1)
+          VALUES (@incidentId, 1, 'incident')
         `);
       const cid = conv.recordset[0].ConversationId;
-      for (const uid of [s.userId, adminId].filter(Boolean)) {
+      // Worker incident chat: worker + manager of zone (manager1 for BP1-5 demos); not CEO
+      const manager = await pool
+        .request()
+        .query(`SELECT TOP 1 UserId FROM dbo.Users WHERE Username = 'manager1' AND IsActive = 1`);
+      const managerId = manager.recordset[0]?.UserId;
+      for (const uid of [s.userId, managerId].filter(Boolean)) {
         await pool
           .request()
           .input("cid", sql.BigInt, cid)
@@ -287,21 +313,28 @@ async function main() {
   await ensureShifts(pool);
   await insertZonesAndMachines(pool);
 
-  await upsertUser(pool, "admin", "admin", hash, true);
+  await upsertUser(pool, "ceo", "ceo", hash, true);
+  await upsertUser(pool, "checker1", "checker", hash, true);
 
-  for (const scope of TABLET_SCOPE) {
-    const userId = await upsertUser(pool, scope.username, "tablet", hash, true);
+  for (const scope of MANAGER_SCOPE) {
+    const userId = await upsertUser(pool, scope.username, "manager", hash, true);
+    await assignScope(pool, userId, scope.username, scope.zones, []);
+  }
+
+  for (const scope of WORKER_SCOPE) {
+    const userId = await upsertUser(pool, scope.username, "worker", hash, true);
     await assignScope(pool, userId, scope.username, scope.zones, scope.machines);
   }
 
-  for (const username of INACTIVE_TABLETS) {
-    await upsertUser(pool, username, "tablet", hash, false);
+  for (const username of LEGACY_INACTIVE) {
+    const type = username === "admin" ? "ceo" : "worker";
+    await upsertUser(pool, username, type, hash, false);
   }
 
   await seedTodayDemo(pool);
 
   console.log("Seed layout done. Demo password:", DEMO_PASSWORD);
-  console.log("Active tablets: tablet1–tablet5 (mỗi tài khoản 2 BP + 10 TB)");
+  console.log("Active: ceo, manager1-2, worker1-5, checker1");
   process.exit(0);
 }
 

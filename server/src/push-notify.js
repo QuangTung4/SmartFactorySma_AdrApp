@@ -187,7 +187,8 @@ async function sendWebPush(row, title, body, data) {
 }
 
 /**
- * Resolve tablet + admin user ids interested in an incident.
+ * Resolve chat recipients for an incident from participants + check pass rules.
+ * Checker incidents: CEO (+ checker). Worker incidents: participants / zone managers (not auto-all CEO).
  * @param {number} incidentId
  */
 export async function recipientsForIncident(incidentId) {
@@ -196,6 +197,13 @@ export async function recipientsForIncident(incidentId) {
     .request()
     .input("incidentId", sql.BigInt, incidentId)
     .query(`
+      DECLARE @pass varchar(20) = (
+        SELECT TOP 1 dc.CheckPass
+        FROM dbo.TaskIncidents ti
+        INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+        WHERE ti.IncidentId = @incidentId
+      );
+
       SELECT DISTINCT u.UserId, u.UserType
       FROM dbo.Users u
       WHERE u.IsActive = 1
@@ -210,14 +218,18 @@ export async function recipientsForIncident(incidentId) {
           INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
           WHERE ti.IncidentId = @incidentId AND dc.EmployeeId IS NOT NULL
           UNION
-          SELECT uma.UserId
+          -- Worker pass: zone managers for the machine
+          SELECT uza.UserId
           FROM dbo.TaskIncidents ti
           INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
-          INNER JOIN dbo.UserMachineAssignments uma ON uma.MachineId = dc.MachineId
-          WHERE ti.IncidentId = @incidentId
+          INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+          INNER JOIN dbo.UserZoneAssignments uza ON uza.ZoneId = m.ZoneId
+          INNER JOIN dbo.Users mgr ON mgr.UserId = uza.UserId AND mgr.UserType = 'manager' AND mgr.IsActive = 1
+          WHERE ti.IncidentId = @incidentId AND ISNULL(@pass, 'worker') = 'worker'
           UNION
-          SELECT adm.UserId FROM dbo.Users adm
-          WHERE adm.UserType = 'admin' AND adm.IsActive = 1
+          -- Checker pass: CEOs only
+          SELECT ceo.UserId FROM dbo.Users ceo
+          WHERE ceo.UserType = 'ceo' AND ceo.IsActive = 1 AND ISNULL(@pass, 'worker') = 'checker'
         )
     `);
   return r.recordset.map((row) => ({

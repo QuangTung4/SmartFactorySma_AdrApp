@@ -2,11 +2,16 @@ package com.smartfactory.tablet.data
 
 import com.smartfactory.tablet.BuildConfig
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class ApiException(message: String) : Exception(message)
@@ -21,6 +26,25 @@ object ApiClient {
     private fun url(path: String): String {
         val base = BuildConfig.API_BASE_URL.trimEnd('/')
         return "$base/${path.trimStart('/')}"
+    }
+
+    /** Absolute URL for /uploads/... media paths. */
+    fun absoluteMediaUrl(pathOrUrl: String?): String? {
+        if (pathOrUrl.isNullOrBlank()) return null
+        if (pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")) return pathOrUrl
+        return url(pathOrUrl.trimStart('/'))
+    }
+
+    fun downloadBitmap(absoluteUrl: String): Bitmap {
+        val req = Request.Builder().url(absoluteUrl).get().build()
+        client.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw ApiException("Tải ảnh HTTP ${response.code}")
+            }
+            val bytes = response.body?.bytes() ?: throw ApiException("Ảnh trống")
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw ApiException("Không giải mã được ảnh")
+        }
     }
 
     private fun execute(request: Request): JSONObject {
@@ -50,10 +74,7 @@ object ApiClient {
             .toRequestBody(jsonMedia)
         val req = Request.Builder().url(url("api/auth/login")).post(payload).build()
         val obj = execute(req)
-        val type = when (obj.optString("userType")) {
-            "admin" -> UserType.Admin
-            else -> UserType.Tablet
-        }
+        val type = parseUserType(obj.optString("userType"))
         val zoneId = obj.opt("zoneId").let { if (it == JSONObject.NULL || it == null) null else it.toString() }
         val zoneCode = obj.optString("zoneCode").ifBlank { null }
         return AuthUser(
@@ -253,18 +274,42 @@ object ApiClient {
         userId: Int,
         text: String,
         sourceLang: String? = null,
+        messageType: String = "text",
+        mediaUrl: String? = null,
     ): ChatMessage {
         val payload = JSONObject()
             .put("userId", userId)
             .put("text", text)
+            .put("messageType", messageType)
         if (!sourceLang.isNullOrBlank()) {
             payload.put("sourceLang", sourceLang)
+        }
+        if (!mediaUrl.isNullOrBlank()) {
+            payload.put("mediaUrl", mediaUrl)
         }
         val req = Request.Builder()
             .url(url("api/tablet/incidents/$incidentId/messages"))
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
         return parseChatMessage(execute(req))
+    }
+
+    fun uploadChatImage(file: File): String {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "image",
+                file.name,
+                file.asRequestBody("image/jpeg".toMediaType()),
+            )
+            .build()
+        val req = Request.Builder()
+            .url(url("api/chat/upload"))
+            .post(body)
+            .build()
+        val o = execute(req)
+        return o.optString("mediaUrl").ifBlank { o.optString("url") }
+            .ifBlank { throw ApiException("Upload không trả mediaUrl") }
     }
 
     /**
@@ -352,6 +397,8 @@ object ApiClient {
             createdAt = o.optString("createdAt").ifBlank { null },
             sourceLang = o.optString("sourceLang").ifBlank { null },
             translations = map,
+            messageType = o.optString("messageType", "text").ifBlank { "text" },
+            mediaUrl = o.optString("mediaUrl").ifBlank { null },
         )
     }
 }

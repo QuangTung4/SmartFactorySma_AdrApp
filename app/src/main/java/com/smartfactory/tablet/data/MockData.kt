@@ -5,16 +5,12 @@ object MockData {
     const val DEMO_PASSWORD = "123456"
 
     val tabletAccounts = listOf(
-        AuthUser(2, "tablet1", UserType.Tablet),
-        AuthUser(3, "tablet2", UserType.Tablet),
-        AuthUser(4, "tablet3", UserType.Tablet),
-        AuthUser(5, "tablet4", UserType.Tablet),
-        AuthUser(6, "tablet5", UserType.Tablet),
-        AuthUser(7, "tablet6", UserType.Tablet),
-        AuthUser(8, "tablet7", UserType.Tablet),
-        AuthUser(9, "tablet8", UserType.Tablet),
-        AuthUser(10, "tablet9", UserType.Tablet),
-        AuthUser(11, "tablet10", UserType.Tablet),
+        AuthUser(100, "worker1", UserType.Worker),
+        AuthUser(101, "worker2", UserType.Worker),
+        AuthUser(102, "worker3", UserType.Worker),
+        AuthUser(103, "worker4", UserType.Worker),
+        AuthUser(104, "worker5", UserType.Worker),
+        AuthUser(105, "checker1", UserType.Checker),
     )
 
     val sampleChecklist = Checklist(

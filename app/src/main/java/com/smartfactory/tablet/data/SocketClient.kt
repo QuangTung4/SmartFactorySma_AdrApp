@@ -181,6 +181,8 @@ object SocketClient {
                 senderName = it.optString("senderName"),
                 createdAt = it.optString("createdAt").ifBlank { null },
                 sourceLang = it.optString("sourceLang").ifBlank { null },
+                messageType = it.optString("messageType", "text").ifBlank { "text" },
+                mediaUrl = it.optString("mediaUrl").ifBlank { null },
             )
         }
         return MessageEvent(

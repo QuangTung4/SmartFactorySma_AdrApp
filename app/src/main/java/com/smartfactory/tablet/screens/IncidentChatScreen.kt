@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -46,9 +48,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.smartfactory.tablet.components.AppShell
+import com.smartfactory.tablet.components.ImageAnnotatorDialog
+import com.smartfactory.tablet.components.ImageViewerDialog
+import com.smartfactory.tablet.data.ApiClient
 import com.smartfactory.tablet.data.AppSession
 import com.smartfactory.tablet.data.ChatLang
 import com.smartfactory.tablet.data.ChatMessage
@@ -63,6 +80,8 @@ import com.smartfactory.tablet.theme.OnSurface
 import com.smartfactory.tablet.theme.Primary
 import com.smartfactory.tablet.theme.Surface
 import com.smartfactory.tablet.theme.WarningSoft
+import java.io.ByteArrayOutputStream
+import androidx.compose.foundation.layout.heightIn
 
 @Composable
 fun IncidentChatScreen(
@@ -85,10 +104,32 @@ fun IncidentChatScreen(
     val locked = incident?.chatLocked == true ||
         incident?.incidentStatus == "resolved"
     var draft by remember(incidentId) { mutableStateOf("") }
+    var annotateBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var viewMediaUrl by remember { mutableStateOf<String?>(null) }
+    var sendingImage by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val langByMsg = remember(incidentId) { mutableStateMapOf<String, ChatLang>() }
     val translatingId by viewModel.translatingMessageId.collectAsStateWithLifecycle()
     val peerTyping by viewModel.peerTyping.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val bmp = runCatching { decodeChatBitmap(context, uri) }.getOrNull()
+        if (bmp != null) annotateBitmap = bmp
+        else viewModel.showToast("Không đọc được ảnh")
+    }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview(),
+    ) { bmp: Bitmap? ->
+        if (bmp != null) annotateBitmap = bmp
+    }
+    val cameraPermission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
+        if (granted) cameraLauncher.launch(null)
+        else viewModel.showToast("Cần quyền camera")
+    }
 
     LaunchedEffect(session.chatMessages.size, peerTyping != null) {
         val last = session.chatMessages.lastIndex + if (peerTyping != null) 1 else 0
@@ -128,6 +169,18 @@ fun IncidentChatScreen(
                     modifier = Modifier.weight(1f),
                 )
             } else {
+                IconButton(
+                    onClick = { if (!sendingImage) galleryLauncher.launch("image/*") },
+                    enabled = !sendingImage,
+                ) {
+                    Icon(Icons.Filled.AddPhotoAlternate, contentDescription = "Thư viện", tint = Primary)
+                }
+                IconButton(
+                    onClick = { if (!sendingImage) cameraPermission.launch(Manifest.permission.CAMERA) },
+                    enabled = !sendingImage,
+                ) {
+                    Icon(Icons.Filled.PhotoCamera, contentDescription = "Chụp ảnh", tint = Primary)
+                }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = {
@@ -195,6 +248,7 @@ fun IncidentChatScreen(
                             langByMsg[msg.id] = lang
                             viewModel.translateChatMessage(msg.id, lang.code)
                         },
+                        onImageClick = { url -> viewMediaUrl = url },
                     )
                 }
                 if (!locked && peerTyping != null) {
@@ -203,6 +257,34 @@ fun IncidentChatScreen(
                     }
                 }
             }
+        }
+
+        viewMediaUrl?.let { url ->
+            ImageViewerDialog(
+                mediaUrl = url,
+                canEdit = !locked && !sendingImage,
+                onDismiss = { viewMediaUrl = null },
+                onEditBitmap = { bmp ->
+                    viewMediaUrl = null
+                    annotateBitmap = bmp
+                },
+            )
+        }
+
+        annotateBitmap?.let { bmp ->
+            ImageAnnotatorDialog(
+                source = bmp,
+                onDismiss = { annotateBitmap = null },
+                onConfirm = { edited ->
+                    annotateBitmap = null
+                    sendingImage = true
+                    val bytes = ByteArrayOutputStream().use { out ->
+                        edited.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        out.toByteArray()
+                    }
+                    viewModel.sendChatImage(bytes) { sendingImage = false }
+                },
+            )
         }
     }
 }
@@ -275,22 +357,24 @@ private fun ChatBubble(
     activeLang: ChatLang?,
     translating: Boolean,
     onPickLang: (ChatLang) -> Unit,
+    onImageClick: (String) -> Unit,
 ) {
-    val isAdmin = msg.sender == "admin"
+    val isMine = msg.sender in setOf("tablet", "worker", "checker")
     val isSystem = msg.sender == "system"
+    val isImage = msg.messageType == "image" && !msg.mediaUrl.isNullOrBlank()
     val align = when {
         isSystem -> Alignment.CenterHorizontally
-        isAdmin -> Alignment.End
+        isMine -> Alignment.End
         else -> Alignment.Start
     }
     val bg = when {
         isSystem -> WarningSoft
-        isAdmin -> Primary
+        isMine -> Primary
         else -> Surface
     }
     val fg = when {
         isSystem -> Muted
-        isAdmin -> OnPrimary
+        isMine -> OnPrimary
         else -> OnSurface
     }
     // Chỉ hiện bản dịch khi user đã chọn ngôn ngữ trên thiết bị này
@@ -308,7 +392,7 @@ private fun ChatBubble(
                 .clip(RoundedCornerShape(16.dp))
                 .background(bg)
                 .then(
-                    if (!isAdmin && !isSystem) Modifier.border(1.dp, Border, RoundedCornerShape(16.dp))
+                    if (!isMine && !isSystem) Modifier.border(1.dp, Border, RoundedCornerShape(16.dp))
                     else Modifier,
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -321,12 +405,25 @@ private fun ChatBubble(
                         color = fg.copy(alpha = 0.75f),
                     )
                 }
-                Text(
-                    displayText,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = fg,
-                )
-                if (!isSystem && activeLang != null) {
+                if (isImage) {
+                    AsyncImage(
+                        model = ApiClient.absoluteMediaUrl(msg.mediaUrl),
+                        contentDescription = "Ảnh chat",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { msg.mediaUrl?.let(onImageClick) },
+                    )
+                } else {
+                    Text(
+                        displayText,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = fg,
+                    )
+                }
+                if (!isSystem && !isImage && activeLang != null) {
                     Text(
                         activeLang.code.uppercase(),
                         style = MaterialTheme.typography.labelSmall,
@@ -345,7 +442,7 @@ private fun ChatBubble(
             }
         }
 
-        if (!isSystem) {
+        if (!isSystem && !isImage) {
             Row(
                 modifier = Modifier
                     .padding(top = 4.dp)
@@ -393,5 +490,19 @@ private fun ChatBubble(
                 }
             }
         }
+    }
+}
+
+private fun decodeChatBitmap(context: android.content.Context, uri: Uri): Bitmap? {
+    return if (Build.VERSION.SDK_INT >= 28) {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+            decoder.isMutableRequired = true
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+    } else {
+        @Suppress("DEPRECATION")
+        MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+            ?.copy(Bitmap.Config.ARGB_8888, true)
     }
 }
