@@ -32,7 +32,17 @@ import {
   normalizeUserType,
   permissionTier,
   USER_TYPES,
+  canChat,
 } from "./roles.js";
+import {
+  assertCanWriteConversation,
+  ensureParticipant,
+  incidentConversationScopeSql,
+  isParticipant,
+  loadUser,
+  participantUserIds,
+  peerTypes,
+} from "./chat-access.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
@@ -923,19 +933,34 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
       return res.status(403).json({ error: "Phòng chat đã khóa" });
     }
 
-    // Đảm bảo tablet là participant
-    await pool
-      .request()
-      .input("conversationId", sql.BigInt, row.ConversationId)
-      .input("userId", sql.Int, senderUserId)
-      .query(
-        `IF NOT EXISTS (
-           SELECT 1 FROM dbo.ConversationParticipants
-           WHERE ConversationId = @conversationId AND UserId = @userId
-         )
-         INSERT INTO dbo.ConversationParticipants (ConversationId, UserId)
-         VALUES (@conversationId, @userId)`,
-      );
+    const shopUser = {
+      userId: senderUserId,
+      userType: normalizeUserType(u.UserType),
+      username: u.Username,
+    };
+    const already = await isParticipant(pool, row.ConversationId, senderUserId);
+    if (!already) {
+      // Only allow if they were the check employee or already should be participant
+      const emp = await pool
+        .request()
+        .input("incidentId", sql.BigInt, incidentId)
+        .input("userId", sql.Int, senderUserId)
+        .query(
+          `SELECT TOP 1 1 AS ok
+           FROM dbo.TaskIncidents ti
+           INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+           WHERE ti.IncidentId = @incidentId AND dc.EmployeeId = @userId`,
+        );
+      if (!emp.recordset[0]) {
+        return res.status(403).json({ error: "Bạn không thuộc phòng chat này" });
+      }
+      await ensureParticipant(pool, row.ConversationId, senderUserId);
+    } else {
+      const peers = await peerTypes(pool, row.ConversationId, senderUserId);
+      if (peers.length && !peers.some((p) => canChat(shopUser.userType, p))) {
+        return res.status(403).json({ error: "Không được chat với đối tượng trong phòng này" });
+      }
+    }
 
     const sourceLang = resolveSourceLang(req.body?.sourceLang, text || "vi");
     const inserted = await pool
@@ -975,6 +1000,7 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
          WHERE c.IncidentId = @incidentId`,
       );
     const zoneId = meta.recordset[0]?.zoneId;
+    const participants = await participantUserIds(pool, row.ConversationId);
     const messagePayload = {
       id: String(msg.MessageId),
       text: text || (messageType === "image" ? "[image]" : ""),
@@ -991,6 +1017,7 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
       conversationId: row.ConversationId,
       zoneId,
       message: messagePayload,
+      participantUserIds: participants,
       preview: {
         lastMessage: messageType === "image" ? "[ảnh]" : text,
         lastMessageAt: messagePayload.createdAt,
@@ -1001,9 +1028,10 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
     });
     void (async () => {
       try {
-        const recipients = await recipientsForIncident(incidentId);
         await sendChatPush({
-          userIds: recipients.map((r) => r.userId),
+          userIds: participants.length
+            ? participants
+            : (await recipientsForIncident(incidentId)).map((r) => r.userId),
           excludeUserId: senderUserId,
           title: `Chat · ${u.Username}`,
           body: (messageType === "image" ? "[ảnh]" : text).slice(0, 120),
@@ -1456,81 +1484,155 @@ app.get("/api/manager/incidents", async (req, res) => {
   }
 });
 
-/** Danh sách phòng chat (mọi tablet / sự cố) — tim theo ten o client
- *  ?userId= — kèm unreadCount theo user đó
+/** Danh sách phòng chat scoped theo userId (bắt buộc cho ACL).
+ *  Incident: manager = worker-pass + zone; CEO = all passes.
+ *  Direct: chỉ phòng user là participant.
+ *  ?userId= — required for filter + unread
  */
 app.get("/api/manager/conversations", async (req, res) => {
   try {
+    const readerId = Number(req.query.userId || 0);
+    if (!readerId) {
+      return res.status(400).json({ error: "Thiếu userId để lọc phòng chat" });
+    }
     const pool = await getPool();
-    const r = await pool.request().query(
-      `SELECT
-          c.ConversationId AS conversationId,
-          c.IsActive AS isActive,
-          ti.IncidentId AS incidentId,
-          ti.IncidentStatus AS incidentStatus,
-          ti.ErrorDescription AS reason,
-          m.MachineCode AS deviceCode,
-          m.MachineName AS deviceName,
-          z.ZoneCode AS zoneCode,
-          z.ZoneName AS zoneName,
-          dc.CheckedBy AS checkedBy,
-          COALESCE(tablet.Username, emp.Username) AS tabletUsername,
-          lastMsg.MessageText AS lastMessage,
-          lastMsg.CreatedAt AS lastMessageAt,
-          ISNULL(msgCount.Cnt, 0) AS messageCount,
-          CASE WHEN c.IsActive = 1 AND ti.IncidentStatus <> 'resolved' THEN 1 ELSE 0 END AS isOpen,
-          ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) AS lastActivityAt,
-          z.ZoneId AS zoneId
-       FROM dbo.Conversations c
-       INNER JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
-       INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
-       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
-       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
-       OUTER APPLY (
-         SELECT TOP 1 u.Username
-         FROM dbo.ConversationParticipants cp
-         INNER JOIN dbo.Users u ON u.UserId = cp.UserId
-         WHERE cp.ConversationId = c.ConversationId AND u.UserType = 'tablet'
-         ORDER BY cp.ParticipationId
-       ) tablet
-       OUTER APPLY (
-         SELECT TOP 1 u2.Username
-         FROM dbo.Users u2
-         WHERE u2.UserId = dc.EmployeeId AND u2.UserType = 'tablet' AND u2.IsActive = 1
-       ) emp
-       OUTER APPLY (
-         SELECT TOP 1 msg.MessageText, msg.CreatedAt
-         FROM dbo.Messages msg
-         WHERE msg.ConversationId = c.ConversationId
-         ORDER BY msg.CreatedAt DESC, msg.MessageId DESC
-       ) lastMsg
-       OUTER APPLY (
-         SELECT COUNT(*) AS Cnt FROM dbo.Messages msg2 WHERE msg2.ConversationId = c.ConversationId
-       ) msgCount
+    const user = await loadUser(pool, readerId);
+    if (!user || !isWebRole(user.userType)) {
+      return res.status(403).json({ error: "Chỉ manager/ceo xem danh sách này" });
+    }
+
+    const scopeSql = incidentConversationScopeSql(user.userType);
+    const request = pool.request().input("userId", sql.Int, readerId);
+    const r = await request.query(
+      `SELECT * FROM (
+         SELECT
+            c.ConversationId AS conversationId,
+            c.ConversationKind AS conversationKind,
+            c.IsActive AS isActive,
+            ti.IncidentId AS incidentId,
+            ti.IncidentStatus AS incidentStatus,
+            ti.ErrorDescription AS reason,
+            m.MachineCode AS deviceCode,
+            m.MachineName AS deviceName,
+            z.ZoneCode AS zoneCode,
+            z.ZoneName AS zoneName,
+            z.ZoneId AS zoneId,
+            dc.CheckedBy AS checkedBy,
+            dc.CheckPass AS checkPass,
+            COALESCE(shop.Username, emp.Username) AS tabletUsername,
+            lastMsg.MessageText AS lastMessage,
+            lastMsg.CreatedAt AS lastMessageAt,
+            ISNULL(msgCount.Cnt, 0) AS messageCount,
+            CASE WHEN c.IsActive = 1 AND ti.IncidentStatus <> 'resolved' THEN 1 ELSE 0 END AS isOpen,
+            ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) AS lastActivityAt,
+            CAST(NULL AS nvarchar(100)) AS peerUsername,
+            CAST(NULL AS varchar(20)) AS peerUserType
+         FROM dbo.Conversations c
+         INNER JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
+         INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+         INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+         INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+         OUTER APPLY (
+           SELECT TOP 1 u.Username
+           FROM dbo.ConversationParticipants cp
+           INNER JOIN dbo.Users u ON u.UserId = cp.UserId
+           WHERE cp.ConversationId = c.ConversationId
+             AND u.UserType IN ('worker','checker','tablet')
+           ORDER BY cp.ParticipationId
+         ) shop
+         OUTER APPLY (
+           SELECT TOP 1 u2.Username
+           FROM dbo.Users u2
+           WHERE u2.UserId = dc.EmployeeId AND u2.IsActive = 1
+         ) emp
+         OUTER APPLY (
+           SELECT TOP 1 msg.MessageText, msg.CreatedAt
+           FROM dbo.Messages msg
+           WHERE msg.ConversationId = c.ConversationId
+           ORDER BY msg.CreatedAt DESC, msg.MessageId DESC
+         ) lastMsg
+         OUTER APPLY (
+           SELECT COUNT(*) AS Cnt FROM dbo.Messages msg2 WHERE msg2.ConversationId = c.ConversationId
+         ) msgCount
+         WHERE ISNULL(c.ConversationKind, 'incident') = 'incident'
+           AND ${scopeSql}
+
+         UNION ALL
+
+         SELECT
+            c.ConversationId AS conversationId,
+            c.ConversationKind AS conversationKind,
+            c.IsActive AS isActive,
+            CAST(NULL AS bigint) AS incidentId,
+            CAST('open' AS varchar(20)) AS incidentStatus,
+            CAST(N'Chat nội bộ' AS nvarchar(200)) AS reason,
+            CAST('' AS nvarchar(50)) AS deviceCode,
+            CAST('' AS nvarchar(100)) AS deviceName,
+            CAST(NULL AS nvarchar(20)) AS zoneCode,
+            CAST(NULL AS nvarchar(100)) AS zoneName,
+            CAST(NULL AS int) AS zoneId,
+            CAST(NULL AS nvarchar(100)) AS checkedBy,
+            CAST(NULL AS varchar(20)) AS checkPass,
+            peer.Username AS tabletUsername,
+            lastMsg.MessageText AS lastMessage,
+            lastMsg.CreatedAt AS lastMessageAt,
+            ISNULL(msgCount.Cnt, 0) AS messageCount,
+            CASE WHEN c.IsActive = 1 THEN 1 ELSE 0 END AS isOpen,
+            ISNULL(lastMsg.CreatedAt, GETDATE()) AS lastActivityAt,
+            peer.Username AS peerUsername,
+            peer.UserType AS peerUserType
+         FROM dbo.Conversations c
+         INNER JOIN dbo.ConversationParticipants me
+           ON me.ConversationId = c.ConversationId AND me.UserId = @userId
+         OUTER APPLY (
+           SELECT TOP 1 u.Username, u.UserType
+           FROM dbo.ConversationParticipants cp
+           INNER JOIN dbo.Users u ON u.UserId = cp.UserId
+           WHERE cp.ConversationId = c.ConversationId AND cp.UserId <> @userId
+           ORDER BY cp.ParticipationId
+         ) peer
+         OUTER APPLY (
+           SELECT TOP 1 msg.MessageText, msg.CreatedAt
+           FROM dbo.Messages msg
+           WHERE msg.ConversationId = c.ConversationId
+           ORDER BY msg.CreatedAt DESC, msg.MessageId DESC
+         ) lastMsg
+         OUTER APPLY (
+           SELECT COUNT(*) AS Cnt FROM dbo.Messages msg2 WHERE msg2.ConversationId = c.ConversationId
+         ) msgCount
+         WHERE c.ConversationKind = 'direct'
+       ) x
        ORDER BY
-         CASE WHEN c.IsActive = 1 AND ti.IncidentStatus <> 'resolved' THEN 0 ELSE 1 END,
-         ISNULL(lastMsg.CreatedAt, dc.SubmittedAt) DESC`,
+         CASE WHEN x.isOpen = 1 THEN 0 ELSE 1 END,
+         x.lastActivityAt DESC`,
     );
 
     const rows = r.recordset.map((row) => {
+      const kind = String(row.conversationKind || "incident").toLowerCase();
+      const isDirect = kind === "direct";
       const tabletUsername = row.tabletUsername || null;
       const isActive = !!(row.isActive === true || row.isActive === 1);
       const isOpen = row.isOpen === 1 || row.isOpen === true;
+      const peerName = row.peerUsername || tabletUsername || "chat";
       return {
         conversationId: String(row.conversationId),
-        incidentId: String(row.incidentId),
+        conversationKind: kind,
+        incidentId: row.incidentId != null ? String(row.incidentId) : null,
         isActive,
         isOpen,
-        incidentStatus: row.incidentStatus,
+        incidentStatus: isDirect ? (isActive ? "open" : "closed") : row.incidentStatus,
         reason: row.reason,
-        deviceCode: row.deviceCode,
-        deviceName: row.deviceName,
+        deviceCode: row.deviceCode || "",
+        deviceName: row.deviceName || "",
         zoneId: row.zoneId != null ? String(row.zoneId) : null,
         zoneCode: row.zoneCode,
         zoneName: row.zoneName,
         checkedBy: row.checkedBy,
+        checkPass: row.checkPass || null,
         tabletUsername,
-        displayName: tabletUsername || "tablet",
+        peerUsername: row.peerUsername || null,
+        peerUserType: row.peerUserType ? normalizeUserType(row.peerUserType) : null,
+        displayName: isDirect ? peerName : tabletUsername || "tablet",
         lastMessage: row.lastMessage || null,
         lastMessageAt: row.lastMessageAt
           ? new Date(row.lastMessageAt).toISOString()
@@ -1543,16 +1645,319 @@ app.get("/api/manager/conversations", async (req, res) => {
       };
     });
 
-    const readerId = Number(req.query.userId || 0);
-    if (readerId) {
-      const convIds = rows.map((x) => Number(x.conversationId));
-      const unreadMap = await unreadByConversation(readerId, convIds);
-      for (const row of rows) {
-        row.unreadCount = unreadMap.get(Number(row.conversationId)) || 0;
-      }
+    const convIds = rows.map((x) => Number(x.conversationId));
+    const unreadMap = await unreadByConversation(readerId, convIds);
+    for (const row of rows) {
+      row.unreadCount = unreadMap.get(Number(row.conversationId)) || 0;
     }
 
     res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Create or get direct M↔CEO conversation */
+app.post("/api/chat/direct", async (req, res) => {
+  try {
+    const userId = Number(req.body?.userId || 0);
+    const peerUserId = Number(req.body?.peerUserId || 0);
+    if (!userId || !peerUserId) {
+      return res.status(400).json({ error: "Thiếu userId hoặc peerUserId" });
+    }
+    if (userId === peerUserId) {
+      return res.status(400).json({ error: "Không thể chat với chính mình" });
+    }
+    const pool = await getPool();
+    const me = await loadUser(pool, userId);
+    const peer = await loadUser(pool, peerUserId);
+    if (!me || !peer) return res.status(404).json({ error: "User không hợp lệ" });
+    if (!canChat(me.userType, peer.userType)) {
+      return res.status(403).json({ error: "Hai vai trò này không được chat trực tiếp" });
+    }
+    if (!isWebRole(me.userType) || !isWebRole(peer.userType)) {
+      return res.status(403).json({ error: "Chat nội bộ chỉ giữa manager và CEO" });
+    }
+
+    const existing = await pool
+      .request()
+      .input("a", sql.Int, userId)
+      .input("b", sql.Int, peerUserId)
+      .query(
+        `SELECT TOP 1 c.ConversationId
+         FROM dbo.Conversations c
+         WHERE c.ConversationKind = 'direct'
+           AND EXISTS (
+             SELECT 1 FROM dbo.ConversationParticipants p1
+             WHERE p1.ConversationId = c.ConversationId AND p1.UserId = @a
+           )
+           AND EXISTS (
+             SELECT 1 FROM dbo.ConversationParticipants p2
+             WHERE p2.ConversationId = c.ConversationId AND p2.UserId = @b
+           )
+         ORDER BY c.ConversationId DESC`,
+      );
+    let conversationId = existing.recordset[0]?.ConversationId;
+    if (!conversationId) {
+      const ins = await pool.request().query(
+        `INSERT INTO dbo.Conversations (IncidentId, IsActive, ConversationKind)
+         OUTPUT INSERTED.ConversationId
+         VALUES (NULL, 1, 'direct')`,
+      );
+      conversationId = ins.recordset[0].ConversationId;
+      await ensureParticipant(pool, conversationId, userId);
+      await ensureParticipant(pool, conversationId, peerUserId);
+    }
+
+    res.status(201).json({
+      conversationId: String(conversationId),
+      conversationKind: "direct",
+      peerUserId,
+      peerUsername: peer.username,
+      peerUserType: peer.userType,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** List CEOs or managers available for DM (opposite web role) */
+app.get("/api/chat/direct-peers", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const me = await loadUser(pool, userId);
+    if (!me || !isWebRole(me.userType)) {
+      return res.status(403).json({ error: "Chỉ manager/ceo" });
+    }
+    const peerType =
+      me.userType === USER_TYPES.CEO ? USER_TYPES.MANAGER : USER_TYPES.CEO;
+    const r = await pool
+      .request()
+      .input("peerType", sql.VarChar(20), peerType)
+      .input("userId", sql.Int, userId)
+      .query(
+        `SELECT UserId AS userId, Username AS username, UserType AS userType
+         FROM dbo.Users
+         WHERE IsActive = 1 AND UserType = @peerType AND UserId <> @userId
+         ORDER BY Username`,
+      );
+    res.json(
+      r.recordset.map((row) => ({
+        userId: row.userId,
+        username: row.username,
+        userType: normalizeUserType(row.userType),
+      })),
+    );
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/manager/conversations/:id/messages", async (req, res) => {
+  try {
+    const conversationId = Number(req.params.id);
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const user = await loadUser(pool, userId);
+    if (!user) return res.status(401).json({ error: "User không hợp lệ" });
+
+    const gate = await assertCanWriteConversation(pool, user, conversationId);
+    // Allow read if participant OR would be allowed to write (join rules)
+    const part = await isParticipant(pool, conversationId, userId);
+    if (!part && !gate.ok) {
+      // CEO may read worker incident threads they can list
+      const meta = await pool
+        .request()
+        .input("conversationId", sql.BigInt, conversationId)
+        .query(
+          `SELECT c.ConversationKind, dc.CheckPass, m.ZoneId
+           FROM dbo.Conversations c
+           LEFT JOIN dbo.TaskIncidents ti ON ti.IncidentId = c.IncidentId
+           LEFT JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+           LEFT JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+           WHERE c.ConversationId = @conversationId`,
+        );
+      const row = meta.recordset[0];
+      if (!row) return res.status(404).json({ error: "Không tìm thấy phòng chat" });
+      const kind = String(row.ConversationKind || "incident").toLowerCase();
+      let allowed = false;
+      if (kind === "incident" && user.userType === USER_TYPES.CEO) allowed = true;
+      if (
+        kind === "incident" &&
+        user.userType === USER_TYPES.MANAGER &&
+        String(row.CheckPass || "worker") === "worker" &&
+        row.ZoneId != null
+      ) {
+        const z = await pool
+          .request()
+          .input("userId", sql.Int, userId)
+          .input("zoneId", sql.Int, row.ZoneId)
+          .query(
+            `SELECT TOP 1 1 AS ok FROM dbo.UserZoneAssignments
+             WHERE UserId = @userId AND ZoneId = @zoneId`,
+          );
+        allowed = Boolean(z.recordset[0]);
+      }
+      if (!allowed) return res.status(403).json({ error: gate.error || "Không có quyền xem" });
+    }
+
+    const r = await pool
+      .request()
+      .input("conversationId", sql.BigInt, conversationId)
+      .query(
+        `SELECT m.MessageId AS id,
+                m.MessageText AS text,
+                m.MessageType AS messageType,
+                m.MediaUrl AS mediaUrl,
+                m.SourceLang AS sourceLang,
+                m.CreatedAt AS createdAt,
+                u.UserId AS senderId,
+                u.Username AS senderName,
+                u.UserType AS sender
+         FROM dbo.Messages m
+         INNER JOIN dbo.Users u ON u.UserId = m.SenderId
+         WHERE m.ConversationId = @conversationId
+         ORDER BY m.CreatedAt ASC, m.MessageId ASC`,
+      );
+
+    const ids = r.recordset.map((row) => row.id);
+    const trMap = {};
+    if (ids.length) {
+      const tr = await pool.request().query(
+        `SELECT MessageId, TargetLang, TranslatedText
+         FROM dbo.MessageTranslations
+         WHERE MessageId IN (${ids.map((id) => Number(id)).join(",")})`,
+      );
+      for (const t of tr.recordset) {
+        const key = String(t.MessageId);
+        if (!trMap[key]) trMap[key] = {};
+        trMap[key][t.TargetLang] = t.TranslatedText;
+      }
+    }
+
+    res.json(
+      r.recordset.map((row) => ({
+        id: String(row.id),
+        text: row.text,
+        messageType: row.messageType || "text",
+        mediaUrl: row.mediaUrl || null,
+        sourceLang: row.sourceLang || null,
+        sender: row.messageType === "system" ? "system" : row.sender,
+        senderName: row.senderName,
+        createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
+        translations: trMap[String(row.id)] || {},
+      })),
+    );
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/manager/conversations/:id/messages", async (req, res) => {
+  try {
+    const conversationId = Number(req.params.id);
+    const text = String(req.body?.text || "").trim();
+    const senderUserId = Number(req.body?.userId || 0);
+    const messageType = String(req.body?.messageType || "text").toLowerCase();
+    const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).slice(0, 500) : null;
+    if (!senderUserId) return res.status(400).json({ error: "Thiếu userId người gửi" });
+    if (messageType === "image" && !mediaUrl) {
+      return res.status(400).json({ error: "Tin ảnh cần mediaUrl" });
+    }
+    if (messageType !== "text" && messageType !== "image") {
+      return res.status(400).json({ error: "messageType phải là text hoặc image" });
+    }
+    if (messageType === "text" && !text) {
+      return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
+    }
+
+    const pool = await getPool();
+    const user = await loadUser(pool, senderUserId);
+    if (!user) return res.status(401).json({ error: "User không hợp lệ" });
+    const gate = await assertCanWriteConversation(pool, user, conversationId);
+    if (!gate.ok) return res.status(403).json({ error: gate.error });
+
+    const displayText = text || (messageType === "image" ? "[image]" : "");
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, displayText);
+    const inserted = await pool
+      .request()
+      .input("conversationId", sql.BigInt, conversationId)
+      .input("userId", sql.Int, senderUserId)
+      .input("text", sql.NVarChar(sql.MAX), displayText)
+      .input("messageType", sql.VarChar(20), messageType)
+      .input("mediaUrl", sql.NVarChar(500), mediaUrl)
+      .input("sourceLang", sql.VarChar(5), sourceLang)
+      .query(
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, MediaUrl, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang, INSERTED.MediaUrl, INSERTED.MessageType
+         VALUES (@conversationId, @userId, @text, @messageType, @mediaUrl, @sourceLang, GETDATE())`,
+      );
+    const msg = inserted.recordset[0];
+    const incidentId = gate.meta?.IncidentId != null ? Number(gate.meta.IncidentId) : null;
+    const zoneId = gate.meta?.ZoneId != null ? gate.meta.ZoneId : null;
+    if (incidentId) {
+      await pool
+        .request()
+        .input("incidentId", sql.BigInt, incidentId)
+        .query(
+          `UPDATE dbo.TaskIncidents
+           SET IncidentStatus = 'processing'
+           WHERE IncidentId = @incidentId AND IncidentStatus = 'pending'`,
+        );
+    }
+
+    const participants = await participantUserIds(pool, conversationId);
+    const messagePayload = {
+      id: String(msg.MessageId),
+      text: displayText,
+      messageType: msg.MessageType || messageType,
+      mediaUrl: msg.MediaUrl || mediaUrl,
+      sourceLang: msg.SourceLang || sourceLang,
+      sender: user.userType,
+      senderName: user.username,
+      createdAt: new Date(msg.CreatedAt).toISOString(),
+      translations: {},
+    };
+    emitMessageNew({
+      incidentId,
+      conversationId,
+      zoneId,
+      message: messagePayload,
+      participantUserIds: participants,
+      preview: {
+        lastMessage: messageType === "image" ? "[ảnh]" : displayText,
+        lastMessageAt: messagePayload.createdAt,
+        lastActivityAt: messagePayload.createdAt,
+        sender: messagePayload.sender,
+        senderName: messagePayload.senderName,
+      },
+    });
+    void (async () => {
+      try {
+        await sendChatPush({
+          userIds: participants,
+          excludeUserId: senderUserId,
+          title: `Chat · ${user.username}`,
+          body: (messageType === "image" ? "[ảnh]" : displayText).slice(0, 120),
+          data: {
+            type: "chat",
+            conversationId: String(conversationId),
+            incidentId: incidentId != null ? String(incidentId) : "",
+          },
+        });
+      } catch (e) {
+        console.warn("[push]", e.message);
+      }
+    })();
+
+    res.status(201).json(messagePayload);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -1625,6 +2030,9 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     const senderUserId = Number(req.body?.userId || 0);
     const messageType = String(req.body?.messageType || "text").toLowerCase();
     const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).slice(0, 500) : null;
+    if (!senderUserId) {
+      return res.status(400).json({ error: "Thiếu userId người gửi" });
+    }
     if (messageType === "image" && !mediaUrl) {
       return res.status(400).json({ error: "Tin ảnh cần mediaUrl" });
     }
@@ -1636,6 +2044,11 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     }
 
     const pool = await getPool();
+    const user = await loadUser(pool, senderUserId);
+    if (!user || !isWebRole(user.userType)) {
+      return res.status(403).json({ error: "Chỉ manager/ceo gửi qua API này" });
+    }
+
     const conv = await pool
       .request()
       .input("incidentId", sql.BigInt, incidentId)
@@ -1647,27 +2060,16 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       );
     const row = conv.recordset[0];
     if (!row) return res.status(404).json({ error: "Không có phòng chat cho sự cố" });
-    if (!row.IsActive || row.IncidentStatus === "resolved") {
-      return res.status(403).json({ error: "Phòng chat đã khóa" });
-    }
 
-    let userId = senderUserId;
-    if (!userId) {
-      const admin = await pool
-        .request()
-        .query(
-          `SELECT TOP 1 UserId FROM dbo.Users WHERE UserType IN ('ceo','manager','admin') AND IsActive = 1 ORDER BY CASE UserType WHEN 'ceo' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END`,
-        );
-      userId = admin.recordset[0]?.UserId;
-    }
-    if (!userId) return res.status(400).json({ error: "Thiếu userId người gửi" });
+    const gate = await assertCanWriteConversation(pool, user, row.ConversationId);
+    if (!gate.ok) return res.status(403).json({ error: gate.error });
 
     const displayText = text || (messageType === "image" ? "[image]" : "");
     const sourceLang = resolveSourceLang(req.body?.sourceLang, displayText);
     const inserted = await pool
       .request()
       .input("conversationId", sql.BigInt, row.ConversationId)
-      .input("userId", sql.Int, userId)
+      .input("userId", sql.Int, senderUserId)
       .input("text", sql.NVarChar(sql.MAX), displayText)
       .input("messageType", sql.VarChar(20), messageType)
       .input("mediaUrl", sql.NVarChar(500), mediaUrl)
@@ -1679,10 +2081,6 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       );
 
     const msg = inserted.recordset[0];
-    const user = await pool
-      .request()
-      .input("userId", sql.Int, userId)
-      .query(`SELECT Username, UserType FROM dbo.Users WHERE UserId = @userId`);
 
     await pool
       .request()
@@ -1704,14 +2102,15 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
          WHERE ti.IncidentId = @incidentId`,
       );
     const zoneId = meta.recordset[0]?.zoneId;
+    const participants = await participantUserIds(pool, row.ConversationId);
     const messagePayload = {
       id: String(msg.MessageId),
       text: displayText,
       messageType: msg.MessageType || messageType,
       mediaUrl: msg.MediaUrl || mediaUrl,
       sourceLang: msg.SourceLang || sourceLang,
-      sender: user.recordset[0]?.UserType || "admin",
-      senderName: user.recordset[0]?.Username || "admin",
+      sender: user.userType,
+      senderName: user.username,
       createdAt: new Date(msg.CreatedAt).toISOString(),
       translations: {},
     };
@@ -1720,6 +2119,7 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
       conversationId: row.ConversationId,
       zoneId,
       message: messagePayload,
+      participantUserIds: participants,
       preview: {
         lastMessage: messageType === "image" ? "[ảnh]" : displayText,
         lastMessageAt: messagePayload.createdAt,
@@ -1730,11 +2130,12 @@ app.post("/api/manager/incidents/:id/messages", async (req, res) => {
     });
     void (async () => {
       try {
-        const recipients = await recipientsForIncident(incidentId);
         await sendChatPush({
-          userIds: recipients.map((r) => r.userId),
-          excludeUserId: userId,
-          title: `Chat · ${messagePayload.senderName}`,
+          userIds: participants.length
+            ? participants
+            : (await recipientsForIncident(incidentId)).map((r) => r.userId),
+          excludeUserId: senderUserId,
+          title: `Chat · ${user.username}`,
           body: (messageType === "image" ? "[ảnh]" : displayText).slice(0, 120),
           data: {
             type: "chat",
@@ -1866,14 +2267,16 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
           .input("conversationId", sql.BigInt, row.ConversationId)
           .query(`UPDATE dbo.Conversations SET IsActive = 0 WHERE ConversationId = @conversationId`);
 
-        const admin = await new sql.Request(tx).query(
-          `SELECT TOP 1 UserId FROM dbo.Users WHERE UserType = 'admin'`,
+        const sysUser = await new sql.Request(tx).query(
+          `SELECT TOP 1 UserId FROM dbo.Users
+           WHERE IsActive = 1 AND UserType IN ('ceo','manager','admin')
+           ORDER BY CASE UserType WHEN 'ceo' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END`,
         );
-        const adminId = admin.recordset[0]?.UserId;
-        if (adminId) {
+        const sysUserId = sysUser.recordset[0]?.UserId;
+        if (sysUserId) {
           await new sql.Request(tx)
             .input("conversationId", sql.BigInt, row.ConversationId)
-            .input("userId", sql.Int, adminId)
+            .input("userId", sql.Int, sysUserId)
             .query(
               `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, SourceLang, CreatedAt)
                VALUES (@conversationId, @userId,
@@ -1890,6 +2293,9 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
         .input("machineId", sql.Int, row.MachineId)
         .query(`SELECT ZoneId FROM dbo.Machines WHERE MachineId = @machineId`);
       const zoneId = zoneR.recordset[0]?.ZoneId;
+      const participants = row.ConversationId
+        ? await participantUserIds(pool, row.ConversationId)
+        : [];
       const systemMsg = {
         id: `sys-${incidentId}-${Date.now()}`,
         text: "Quản lý đã xác nhận SỬA XONG. Phòng chat đã khóa.",
@@ -1905,12 +2311,14 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
         incidentStatus: "resolved",
         isActive: false,
         message: systemMsg,
+        participantUserIds: participants,
       });
       emitMessageNew({
         incidentId,
         conversationId: row.ConversationId,
         zoneId,
         message: systemMsg,
+        participantUserIds: participants,
         preview: {
           lastMessage: systemMsg.text,
           lastMessageAt: systemMsg.createdAt,
@@ -2184,11 +2592,15 @@ app.post("/api/push/register", async (req, res) => {
 app.post("/api/chat/mark-read", async (req, res) => {
   try {
     const userId = Number(req.body?.userId || 0);
+    const conversationId = Number(req.body?.conversationId || 0);
     const incidentId = Number(req.body?.incidentId || 0);
-    if (!userId || !incidentId) {
-      return res.status(400).json({ error: "Cần userId và incidentId" });
+    if (!userId || (!conversationId && !incidentId)) {
+      return res.status(400).json({ error: "Cần userId và conversationId hoặc incidentId" });
     }
-    const result = await markConversationRead(userId, incidentId);
+    const result = await markConversationRead(userId, {
+      conversationId: conversationId || undefined,
+      incidentId: incidentId || undefined,
+    });
     res.json(result);
   } catch (err) {
     console.error(err);

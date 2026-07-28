@@ -30,21 +30,25 @@ export async function ensureReadStateTable() {
 
 /**
  * Mark conversation as read up to latest message.
+ * Pass conversationId directly, or incidentId to resolve the room.
  * @param {number} userId
- * @param {number} incidentId
+ * @param {{ conversationId?: number, incidentId?: number }} opts
  */
-export async function markConversationRead(userId, incidentId) {
+export async function markConversationRead(userId, opts = {}) {
   const ok = await ensureReadStateTable();
   if (!ok) return { ok: false, reason: "no_table" };
 
   const pool = await getPool();
-  const conv = await pool
-    .request()
-    .input("incidentId", sql.BigInt, incidentId)
-    .query(
-      `SELECT ConversationId FROM dbo.Conversations WHERE IncidentId = @incidentId`,
-    );
-  const conversationId = conv.recordset[0]?.ConversationId;
+  let conversationId = Number(opts.conversationId || 0) || null;
+  if (!conversationId && opts.incidentId) {
+    const conv = await pool
+      .request()
+      .input("incidentId", sql.BigInt, opts.incidentId)
+      .query(
+        `SELECT ConversationId FROM dbo.Conversations WHERE IncidentId = @incidentId`,
+      );
+    conversationId = conv.recordset[0]?.ConversationId ?? null;
+  }
   if (!conversationId) return { ok: false, reason: "no_conversation" };
 
   const last = await pool
@@ -103,7 +107,7 @@ export async function unreadByConversation(userId, conversationIds) {
       FROM dbo.Messages m
       WHERE m.ConversationId IN (${idList})
         AND m.SenderId <> @userId
-        AND m.MessageType = 'text'
+        AND ISNULL(m.MessageType, 'text') IN ('text', 'image')
       GROUP BY m.ConversationId
     `);
     for (const row of r.recordset) {
@@ -119,7 +123,7 @@ export async function unreadByConversation(userId, conversationIds) {
       ON rs.ConversationId = m.ConversationId AND rs.UserId = @userId
     WHERE m.ConversationId IN (${idList})
       AND m.SenderId <> @userId
-      AND m.MessageType = 'text'
+      AND ISNULL(m.MessageType, 'text') IN ('text', 'image')
       AND (rs.LastReadMessageId IS NULL OR m.MessageId > rs.LastReadMessageId)
     GROUP BY m.ConversationId
   `);

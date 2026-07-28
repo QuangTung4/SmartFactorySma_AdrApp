@@ -88,6 +88,22 @@ export function attachChatSocket(httpServer) {
       socket.leave(`zone:${zoneId}`);
     });
 
+    socket.on("join:conversation", (payload = {}) => {
+      const conversationId = String(payload.conversationId || "");
+      if (!conversationId) return;
+      socket.join(`conversation:${conversationId}`);
+      socket.data.conversationId = conversationId;
+      if (payload.userId != null) socket.data.userId = payload.userId;
+    });
+
+    socket.on("leave:conversation", (payload = {}) => {
+      const conversationId = String(
+        payload.conversationId || socket.data.conversationId || "",
+      );
+      if (!conversationId) return;
+      socket.leave(`conversation:${conversationId}`);
+    });
+
     socket.on("join:managers", () => {
       socket.join("managers");
       socket.data.userType = socket.data.userType || "admin";
@@ -174,33 +190,54 @@ export function getChatIo() {
 
 /**
  * @param {{
- *   incidentId: string|number,
+ *   incidentId?: string|number|null,
  *   conversationId?: string|number|null,
  *   zoneId?: string|number|null,
  *   message: object,
  *   preview?: object,
+ *   participantUserIds?: number[],
  * }} payload
  */
 export function emitMessageNew(payload) {
   const io = ioRef;
   if (!io) return;
-  const incidentId = String(payload.incidentId);
+  const incidentId =
+    payload.incidentId != null && payload.incidentId !== ""
+      ? String(payload.incidentId)
+      : null;
+  const conversationId =
+    payload.conversationId != null ? String(payload.conversationId) : null;
   const zoneId = payload.zoneId != null ? String(payload.zoneId) : null;
   const body = {
     incidentId,
-    conversationId: payload.conversationId != null ? String(payload.conversationId) : null,
+    conversationId,
     zoneId,
     message: payload.message,
     preview: payload.preview || null,
   };
-  // Incident room (open thread) + zone (tablet dock) + managers (web)
-  io.to(`incident:${incidentId}`).emit("message:new", body);
+  if (incidentId) {
+    io.to(`incident:${incidentId}`).emit("message:new", body);
+  }
+  if (conversationId) {
+    io.to(`conversation:${conversationId}`).emit("message:new", body);
+  }
   if (zoneId) {
     io.to(`zone:${zoneId}`).emit("message:new", body);
     io.to(`zone:${zoneId}`).emit("conversation:updated", body);
   }
-  io.to("managers").emit("conversation:updated", body);
-  io.to("managers").emit("message:new", body);
+  const users = Array.isArray(payload.participantUserIds)
+    ? payload.participantUserIds
+    : [];
+  for (const uid of users) {
+    if (uid == null) continue;
+    io.to(`user:${uid}`).emit("message:new", body);
+    io.to(`user:${uid}`).emit("conversation:updated", body);
+  }
+  // Fallback for web clients that only joined managers (until all join:user)
+  if (!users.length) {
+    io.to("managers").emit("conversation:updated", body);
+    io.to("managers").emit("message:new", body);
+  }
 }
 
 /**
@@ -211,6 +248,7 @@ export function emitMessageNew(payload) {
  *   incidentStatus?: string,
  *   isActive?: boolean,
  *   message?: object|null,
+ *   participantUserIds?: number[],
  * }} payload
  */
 export function emitIncidentResolved(payload) {
@@ -228,6 +266,16 @@ export function emitIncidentResolved(payload) {
   };
   io.to(`incident:${incidentId}`).emit("incident:resolved", body);
   if (zoneId) io.to(`zone:${zoneId}`).emit("conversation:updated", body);
-  io.to("managers").emit("conversation:updated", body);
-  io.to("managers").emit("incident:resolved", body);
+  const users = Array.isArray(payload.participantUserIds)
+    ? payload.participantUserIds
+    : [];
+  for (const uid of users) {
+    if (uid == null) continue;
+    io.to(`user:${uid}`).emit("incident:resolved", body);
+    io.to(`user:${uid}`).emit("conversation:updated", body);
+  }
+  if (!users.length) {
+    io.to("managers").emit("conversation:updated", body);
+    io.to("managers").emit("incident:resolved", body);
+  }
 }

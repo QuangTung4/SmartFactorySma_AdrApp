@@ -71,6 +71,7 @@ import com.smartfactory.tablet.data.ChatLang
 import com.smartfactory.tablet.data.ChatMessage
 import com.smartfactory.tablet.data.ContentLabels
 import com.smartfactory.tablet.data.PeerTyping
+import com.smartfactory.tablet.data.UserType
 import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.theme.AccentSoft
 import com.smartfactory.tablet.theme.Border
@@ -188,7 +189,12 @@ fun IncidentChatScreen(
                         viewModel.onChatDraftChanged(it, chatLocked = false)
                     },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Nhắn quản lý…") },
+                    placeholder = {
+                        Text(
+                            if (session.user?.userType == UserType.Checker) "Nhắn CEO…"
+                            else "Nhắn quản lý…",
+                        )
+                    },
                     singleLine = true,
                 )
                 IconButton(

@@ -18,7 +18,6 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.smartfactory.tablet.components.ChatBubbleDock
 import com.smartfactory.tablet.data.ChatNotificationHelper
-import com.smartfactory.tablet.data.DeviceWorkStatus
 import com.smartfactory.tablet.screens.ChecklistScreen
 import com.smartfactory.tablet.screens.DashboardScreen
 import com.smartfactory.tablet.screens.IncidentListScreen
@@ -128,18 +127,6 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                             } else {
                                 viewModel.showToast("Chưa có phòng chat cho thiết bị này")
                             }
-                        }
-                    },
-                    onQrMock = {
-                        val target = session.devices.firstOrNull {
-                            val st = viewModel.deviceState(it.id)
-                            st.status == DeviceWorkStatus.Todo || st.status == DeviceWorkStatus.Draft
-                        } ?: session.devices.firstOrNull()
-                        if (target != null) {
-                            viewModel.showToast("Đã quét: ${target.code} · ${target.name}")
-                            navController.navigate(Routes.checklist(target.id))
-                        } else {
-                            viewModel.showToast("Không có thiết bị trong bộ phận")
                         }
                     },
                 )

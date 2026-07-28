@@ -103,6 +103,7 @@ import com.smartfactory.tablet.data.ChatLang
 import com.smartfactory.tablet.data.ChatMessage
 import com.smartfactory.tablet.data.IncidentSummary
 import com.smartfactory.tablet.data.PeerTyping
+import com.smartfactory.tablet.data.UserType
 import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.theme.AccentSoft
 import com.smartfactory.tablet.theme.Background
@@ -604,7 +605,10 @@ fun ChatBubbleDock(
                                 enabled = !locked,
                                 placeholder = {
                                     Text(
-                                        if (locked) "Phòng chat đã khóa" else "Nhắn quản lý…",
+                                        if (locked) "Phòng chat đã khóa"
+                                        else if (session.user?.userType == UserType.Checker)
+                                            "Nhắn CEO…"
+                                        else "Nhắn quản lý…",
                                         style = MaterialTheme.typography.bodyMedium,
                                     )
                                 },

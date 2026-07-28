@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,19 +18,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Place
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -53,7 +49,6 @@ import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.theme.Danger
 import com.smartfactory.tablet.theme.DangerSoft
 import com.smartfactory.tablet.theme.Muted
-import com.smartfactory.tablet.theme.OnPrimary
 import com.smartfactory.tablet.theme.OnSurface
 import com.smartfactory.tablet.theme.Primary
 import com.smartfactory.tablet.theme.Success
@@ -71,7 +66,6 @@ fun DashboardScreen(
     onOpenDevice: (String) -> Unit,
     onOpenIncidents: () -> Unit,
     onOpenChatForDevice: (String) -> Unit,
-    onQrMock: () -> Unit,
 ) {
     LaunchedEffect(session.selectedZoneId) {
         if (session.selectedZoneId != null) viewModel.refreshDashboard()
@@ -91,132 +85,110 @@ fun DashboardScreen(
     val total = enriched.size
     val zoneTitle = ContentLabels.zone(session.selectedZoneCode, session.selectedZoneName)
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AppShell(
-            title = zoneTitle,
-            subtitle = "${session.shiftLabel} · ${session.sessionDate}",
-            username = ContentLabels.tablet(session.user?.username),
-            showBack = true,
-            onBack = onBack,
-            onLogout = onLogout,
-            footer = {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "$done/$total thiết bị đã kiểm",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = OnSurface,
-                    )
-                    Text(
-                        buildString {
-                            append("$todo chưa kiểm")
-                            if (draft > 0) append(" · $draft đang làm dở")
-                            if (missed > 0) append(" · $missed quá hạn")
-                            if (ngCount > 0) append(" · $ngCount NG")
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Muted,
-                    )
-                }
+    AppShell(
+        title = zoneTitle,
+        subtitle = "${session.shiftLabel} · ${session.sessionDate}",
+        username = ContentLabels.tablet(session.user?.username),
+        showBack = true,
+        onBack = onBack,
+        onLogout = onLogout,
+        footer = {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "$done/$total thiết bị đã kiểm",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = OnSurface,
+                )
+                Text(
+                    buildString {
+                        append("$todo chưa kiểm")
+                        if (draft > 0) append(" · $draft đang làm dở")
+                        if (missed > 0) append(" · $missed quá hạn")
+                        if (ngCount > 0) append(" · $ngCount NG")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Muted,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFFE8EEF3)),
+            ) {
                 Box(
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth(if (total == 0) 0f else done.toFloat() / total)
                         .height(8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xFFE8EEF3)),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(if (total == 0) 0f else done.toFloat() / total)
-                            .height(8.dp)
-                            .background(Success),
-                    )
-                }
-            },
+                        .background(Success),
+                )
+            }
+        },
+    ) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 280.dp),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 280.dp),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 72.dp),
-            ) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    ShiftBanner(
-                        shiftLabel = session.shiftLabel,
-                        sessionDate = session.sessionDate,
-                        canSubmit = session.canSubmit,
-                        formOpenTime = session.formOpenTime,
-                        formDeadlineTime = session.formDeadlineTime,
-                    )
-                }
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        StatCard("OK", okCount, SuccessSoft, Success, Modifier.weight(1f))
-                        StatCard("NG", ngCount, DangerSoft, Danger, Modifier.weight(1f))
-                        StatCard("Chưa kiểm", todo + draft, WarningSoft, Warning, Modifier.weight(1f))
-                        StatCard("Quá hạn", missed, Surface, OnSurface, Modifier.weight(1f))
-                    }
-                }
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "Thiết bị cần kiểm tra",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = OnSurface,
-                        )
-                        TextButton(onClick = onOpenIncidents) {
-                            Icon(
-                                Icons.Default.Forum,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text("  Chat sự cố")
-                        }
-                    }
-                }
-                items(enriched, key = { it.first.id }) { (device, state) ->
-                    DeviceCard(
-                        device = device,
-                        state = state,
-                        onClick = {
-                            if (state.checkStatus.equals("NG", true)) {
-                                onOpenChatForDevice(device.id)
-                            } else {
-                                onOpenDevice(device.id)
-                            }
-                        },
-                        onOpenChecklist = { onOpenDevice(device.id) },
-                    )
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                ShiftBanner(
+                    shiftLabel = session.shiftLabel,
+                    sessionDate = session.sessionDate,
+                    canSubmit = session.canSubmit,
+                    formOpenTime = session.formOpenTime,
+                    formDeadlineTime = session.formDeadlineTime,
+                )
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    StatCard("OK", okCount, SuccessSoft, Success, Modifier.weight(1f))
+                    StatCard("NG", ngCount, DangerSoft, Danger, Modifier.weight(1f))
+                    StatCard("Chưa kiểm", todo + draft, WarningSoft, Warning, Modifier.weight(1f))
+                    StatCard("Quá hạn", missed, Surface, OnSurface, Modifier.weight(1f))
                 }
             }
-        }
-
-        FloatingActionButton(
-            onClick = onQrMock,
-            containerColor = Primary,
-            contentColor = OnPrimary,
-            shape = CircleShape,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 24.dp, bottom = 100.dp)
-                .size(64.dp),
-        ) {
-            Icon(
-                Icons.Default.QrCodeScanner,
-                contentDescription = "Quét QR",
-                modifier = Modifier.size(28.dp),
-            )
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Thiết bị cần kiểm tra",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = OnSurface,
+                    )
+                    TextButton(onClick = onOpenIncidents) {
+                        Icon(
+                            Icons.Default.Forum,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text("  Chat sự cố")
+                    }
+                }
+            }
+            items(enriched, key = { it.first.id }) { (device, state) ->
+                DeviceCard(
+                    device = device,
+                    state = state,
+                    onClick = {
+                        if (state.checkStatus.equals("NG", true)) {
+                            onOpenChatForDevice(device.id)
+                        } else {
+                            onOpenDevice(device.id)
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -246,7 +218,6 @@ private fun DeviceCard(
     device: Device,
     state: DeviceSessionState,
     onClick: () -> Unit,
-    onOpenChecklist: () -> Unit,
 ) {
     val ui = statusUi(state)
     val shape = RoundedCornerShape(18.dp)
@@ -254,6 +225,7 @@ private fun DeviceCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .height(168.dp)
             .clip(shape)
             .background(ui.bg)
             .border(2.dp, ui.tint.copy(alpha = 0.35f), shape)
@@ -308,10 +280,9 @@ private fun DeviceCard(
                 )
             }
         }
+        Spacer(modifier = Modifier.weight(1f))
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 12.dp),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -329,15 +300,6 @@ private fun DeviceCard(
                     color = Primary,
                     style = MaterialTheme.typography.labelLarge,
                 )
-            }
-        }
-        if (isNg) {
-            Button(
-                onClick = onOpenChecklist,
-                modifier = Modifier.padding(top = 8.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Primary),
-            ) {
-                Text("Xem phiếu")
             }
         }
     }
