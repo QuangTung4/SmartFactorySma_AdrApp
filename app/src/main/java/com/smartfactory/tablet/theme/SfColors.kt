@@ -30,17 +30,17 @@ data class SfColors(
 )
 
 val LightSfColors = SfColors(
-    primary = Color(0xFF1E6091),
-    primaryGlow = Color(0xFF2B7AB3),
+    primary = Color(0xFF1E3A5F),
+    primaryGlow = Color(0xFF2A4A73),
     onPrimary = Color(0xFFFFFFFF),
-    background = Color(0xFFF4F7F9),
+    background = Color(0xFFEEF2F6),
     surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF1F2A37),
     muted = Color(0xFF64748B),
-    mutedBg = Color(0xFFE8EEF2),
-    secondary = Color(0xFFE8EEF2),
-    border = Color(0xFFD5DEE7),
-    accentSoft = Color(0xFFE8F1F8),
+    mutedBg = Color(0xFFE4EAF1),
+    secondary = Color(0xFFE4EAF1),
+    border = Color(0xFFD0D8E2),
+    accentSoft = Color(0xFFE8EEF4),
     success = Color(0xFF28A745),
     successSoft = Color(0xFFE8F6EC),
     warning = Color(0xFFFFC107),
@@ -49,14 +49,14 @@ val LightSfColors = SfColors(
     danger = Color(0xFFDC3545),
     dangerSoft = Color(0xFFFCEBEC),
     chartMissing = Color(0xFF8B95A5),
-    sidebar = Color(0xFFF7FAFC),
+    sidebar = Color(0xFFF5F7FA),
 )
 
 val DarkSfColors = SfColors(
-    primary = Color(0xFF3B8BC4),
-    primaryGlow = Color(0xFF5AA3D4),
+    primary = Color(0xFF3B6EA5),
+    primaryGlow = Color(0xFF5A8BC0),
     onPrimary = Color(0xFFFFFFFF),
-    background = Color(0xFF111827),
+    background = Color(0xFF0F172A),
     surface = Color(0xFF1A2332),
     onSurface = Color(0xFFF1F5F9),
     muted = Color(0xFF94A3B8),
@@ -72,7 +72,7 @@ val DarkSfColors = SfColors(
     danger = Color(0xFFE85A67),
     dangerSoft = Color(0xFF3D1A20),
     chartMissing = Color(0xFF8B95A5),
-    sidebar = Color(0xFF0F172A),
+    sidebar = Color(0xFF0B1220),
 )
 
 val LocalSfColors = staticCompositionLocalOf { LightSfColors }

@@ -25,6 +25,54 @@ data class AuthUser(
     val zoneCode: String? = null,
 )
 
+data class CheckerSummaryTotals(
+    val total: Int,
+    val ok: Int,
+    val ng: Int,
+    val missing: Int,
+    val unchecked: Int,
+    val compliance: Double,
+    val sessionDate: String,
+    val shiftCode: String?,
+    val zoneId: String?,
+    val periodMode: String? = null,
+    val dateFrom: String? = null,
+    val dateTo: String? = null,
+)
+
+data class CheckerSummaryRow(
+    val machineId: String,
+    val deviceCode: String,
+    val deviceName: String,
+    val zoneId: String?,
+    val zoneCode: String,
+    val zoneName: String,
+    val reportStatus: String,
+    val checkedBy: String?,
+    val checkedAt: String?,
+    val shiftCode: String?,
+    val checkDate: String? = null,
+)
+
+data class CheckerSummaryResponse(
+    val summary: CheckerSummaryTotals,
+    val machines: List<CheckerSummaryRow>,
+)
+
+data class ReportDocumentItem(
+    val documentId: String,
+    val fileName: String,
+    val byteSize: Int,
+    val direction: String,
+    val periodLabel: String?,
+    val dateFrom: String?,
+    val dateTo: String?,
+    val shiftCode: String?,
+    val zoneCodes: String?,
+    val source: String,
+    val createdAt: String?,
+)
+
 data class Zone(
     val id: String,
     val code: String,
@@ -134,7 +182,14 @@ data class IncidentSummary(
     val isOpen: Boolean = incidentStatus != "resolved" && isActive,
     val lastActivityAt: String? = lastMessageAt,
     val unreadCount: Int = 0,
-)
+    /** incident | direct */
+    val conversationKind: String = "incident",
+    val peerUserType: String? = null,
+) {
+    val isDirect: Boolean
+        get() = conversationKind.equals("direct", ignoreCase = true) ||
+            incidentId.startsWith("c-")
+}
 
 data class ChatMessage(
     val id: String,

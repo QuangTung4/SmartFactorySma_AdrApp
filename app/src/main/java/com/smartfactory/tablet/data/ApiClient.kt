@@ -212,6 +212,9 @@ object ApiClient {
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val kind = o.optString("conversationKind", "incident").ifBlank { "incident" }
+                val code = o.getString("deviceCode")
+                val rawName = o.optString("deviceName")
                 add(
                     IncidentSummary(
                         incidentId = o.getString("incidentId"),
@@ -222,11 +225,12 @@ object ApiClient {
                         incidentStatus = o.optString("incidentStatus"),
                         reason = o.optString("reason").ifBlank { null },
                         machineId = o.optString("machineId"),
-                        deviceCode = o.getString("deviceCode"),
-                        deviceName = ContentLabels.machine(
-                            o.getString("deviceCode"),
-                            o.optString("deviceName"),
-                        ),
+                        deviceCode = code,
+                        deviceName = if (kind == "direct") {
+                            rawName.ifBlank { code }
+                        } else {
+                            ContentLabels.machine(code, rawName)
+                        },
                         zoneCode = o.optString("zoneCode").ifBlank { null },
                         zoneName = ContentLabels.zone(
                             o.optString("zoneCode").ifBlank { null },
@@ -249,6 +253,8 @@ object ApiClient {
                         lastActivityAt = o.optString("lastActivityAt").ifBlank { null }
                             ?: o.optString("lastMessageAt").ifBlank { null },
                         unreadCount = o.optInt("unreadCount", 0),
+                        conversationKind = kind,
+                        peerUserType = o.optString("peerUserType").ifBlank { null },
                     ),
                 )
             }
@@ -367,18 +373,206 @@ object ApiClient {
         execute(req)
     }
 
-    fun markChatRead(userId: Int, incidentId: String) {
-        val payload = JSONObject()
-            .put("userId", userId)
-            .put("incidentId", incidentId.toLongOrNull() ?: incidentId)
-            .toString()
-            .toRequestBody(jsonMedia)
+    fun markChatRead(userId: Int, incidentId: String, conversationId: String? = null) {
+        val payload = JSONObject().put("userId", userId)
+        if (incidentId.startsWith("c-") || !conversationId.isNullOrBlank()) {
+            val cid = conversationId
+                ?: incidentId.removePrefix("c-")
+            payload.put("conversationId", cid.toLongOrNull() ?: cid)
+        } else {
+            payload.put("incidentId", incidentId.toLongOrNull() ?: incidentId)
+        }
         val req = Request.Builder()
             .url(url("api/chat/mark-read"))
-            .post(payload)
+            .post(payload.toString().toRequestBody(jsonMedia))
             .build()
         execute(req)
     }
+
+    fun directPeers(userId: Int): List<Pair<Int, String>> {
+        val req = Request.Builder()
+            .url(url("api/chat/direct-peers?userId=$userId"))
+            .get()
+            .build()
+        val arr = execute(req).getJSONArray("items")
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(o.getInt("userId") to o.optString("username"))
+            }
+        }
+    }
+
+    fun createDirectChat(userId: Int, peerUserId: Int): String {
+        val payload = JSONObject()
+            .put("userId", userId)
+            .put("peerUserId", peerUserId)
+            .toString()
+            .toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(url("api/chat/direct"))
+            .post(payload)
+            .build()
+        val o = execute(req)
+        val conversationId = o.getString("conversationId")
+        return "c-$conversationId"
+    }
+
+    fun checkerSummary(
+        userId: Int,
+        mode: String,
+        date: String,
+        month: Int? = null,
+        year: Int? = null,
+        shift: String? = null,
+        zoneId: String? = null,
+    ): CheckerSummaryResponse {
+        val q = StringBuilder("api/tablet/checker-summary?userId=$userId&mode=$mode&date=$date")
+        if (month != null) q.append("&month=$month")
+        if (year != null) q.append("&year=$year")
+        if (!shift.isNullOrBlank() && shift != "ALL") q.append("&shift=$shift")
+        if (!zoneId.isNullOrBlank()) q.append("&zoneId=$zoneId")
+        val req = Request.Builder().url(url(q.toString())).get().build()
+        val obj = execute(req)
+        val summaryObj = obj.getJSONObject("summary")
+        val summary = CheckerSummaryTotals(
+            total = summaryObj.optInt("total"),
+            ok = summaryObj.optInt("ok"),
+            ng = summaryObj.optInt("ng"),
+            missing = summaryObj.optInt("missing"),
+            unchecked = summaryObj.optInt("unchecked"),
+            compliance = summaryObj.optDouble("compliance", 0.0),
+            sessionDate = summaryObj.optString("sessionDate"),
+            shiftCode = summaryObj.optString("shiftCode").ifBlank { null },
+            zoneId = summaryObj.opt("zoneId").let {
+                if (it == JSONObject.NULL || it == null) null else it.toString()
+            },
+            periodMode = summaryObj.optString("periodMode").ifBlank { null },
+            dateFrom = summaryObj.optString("dateFrom").ifBlank { null },
+            dateTo = summaryObj.optString("dateTo").ifBlank { null },
+        )
+        val machines = mutableListOf<CheckerSummaryRow>()
+        val arr = obj.optJSONArray("machines") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            machines.add(
+                CheckerSummaryRow(
+                    machineId = o.opt("machineId")?.toString().orEmpty(),
+                    deviceCode = o.optString("deviceCode"),
+                    deviceName = o.optString("deviceName"),
+                    zoneId = o.opt("zoneId")?.toString(),
+                    zoneCode = o.optString("zoneCode"),
+                    zoneName = o.optString("zoneName"),
+                    reportStatus = o.optString("reportStatus", "unchecked"),
+                    checkedBy = o.optString("checkedBy").ifBlank { null },
+                    checkedAt = o.optString("checkedAt").ifBlank { null },
+                    shiftCode = o.optString("shiftCode").ifBlank { null },
+                    checkDate = o.optString("checkDate").ifBlank { null },
+                ),
+            )
+        }
+        return CheckerSummaryResponse(summary, machines)
+    }
+
+    fun checkerReportDocuments(
+        userId: Int,
+        periodKind: String? = null,
+        year: Int? = null,
+        month: Int? = null,
+        shiftCode: String? = null,
+        zoneCode: String? = null,
+        direction: String? = null,
+    ): List<ReportDocumentItem> {
+        val q = StringBuilder("api/tablet/report-documents?userId=$userId")
+        if (!periodKind.isNullOrBlank() && periodKind != "ALL") q.append("&periodKind=$periodKind")
+        if (year != null) q.append("&year=$year")
+        if (month != null) q.append("&month=$month")
+        if (!shiftCode.isNullOrBlank() && shiftCode != "ALL") q.append("&shiftCode=$shiftCode")
+        if (!zoneCode.isNullOrBlank() && zoneCode != "ALL") q.append("&zoneCode=$zoneCode")
+        if (!direction.isNullOrBlank() && direction != "ALL") q.append("&direction=$direction")
+        val req = Request.Builder()
+            .url(url(q.toString()))
+            .get()
+            .build()
+        val obj = execute(req)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<ReportDocumentItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(
+                ReportDocumentItem(
+                    documentId = o.getString("documentId"),
+                    fileName = o.optString("fileName"),
+                    byteSize = o.optInt("byteSize"),
+                    direction = o.optString("direction"),
+                    periodLabel = o.optString("periodLabel").ifBlank { null },
+                    dateFrom = o.optString("dateFrom").ifBlank { null },
+                    dateTo = o.optString("dateTo").ifBlank { null },
+                    shiftCode = o.optString("shiftCode").ifBlank { null },
+                    zoneCodes = o.optString("zoneCodes").ifBlank { null },
+                    source = o.optString("source"),
+                    createdAt = o.optString("createdAt").ifBlank { null },
+                ),
+            )
+        }
+        return out
+    }
+
+    fun saveCheckerReportDocument(
+        userId: Int,
+        pdfFile: File,
+        fileName: String,
+        meta: Map<String, String>,
+    ): String {
+        val bodyBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("userId", userId.toString())
+            .addFormDataPart("fileName", fileName)
+            .addFormDataPart("direction", "exported")
+            .addFormDataPart(
+                "file",
+                fileName,
+                pdfFile.asRequestBody("application/pdf".toMediaType()),
+            )
+        for ((k, v) in meta) {
+            if (v.isNotBlank()) bodyBuilder.addFormDataPart(k, v)
+        }
+        val req = Request.Builder()
+            .url(url("api/tablet/report-documents"))
+            .post(bodyBuilder.build())
+            .build()
+        val obj = execute(req)
+        return obj.optString("documentId")
+    }
+
+    fun sendCheckerReportToCeo(
+        userId: Int,
+        pdfFile: File,
+        fileName: String,
+        meta: Map<String, String>,
+    ): String {
+        val bodyBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("userId", userId.toString())
+            .addFormDataPart("fileName", fileName)
+            .addFormDataPart(
+                "file",
+                fileName,
+                pdfFile.asRequestBody("application/pdf".toMediaType()),
+            )
+        for ((k, v) in meta) {
+            if (v.isNotBlank()) bodyBuilder.addFormDataPart(k, v)
+        }
+        val req = Request.Builder()
+            .url(url("api/tablet/report-documents/send-to-ceo"))
+            .post(bodyBuilder.build())
+            .build()
+        val obj = execute(req)
+        return obj.optJSONObject("sent")?.optString("documentId").orEmpty()
+    }
+
+    fun checkerReportFileUrl(documentId: String, userId: Int): String =
+        url("api/tablet/report-documents/$documentId/file?userId=$userId")
 
     private fun parseChatMessage(o: JSONObject): ChatMessage {
         val trObj = o.optJSONObject("translations")

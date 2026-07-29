@@ -43,6 +43,23 @@ import {
   participantUserIds,
   peerTypes,
 } from "./chat-access.js";
+import {
+  assertCanReadIncident,
+  assertCanResolveIncident,
+  dailyCheckPassJoinSql,
+  dailyCheckScopeSql,
+  machineScopeSql,
+  requireWebViewer,
+} from "./manager-scope.js";
+import {
+  absoluteReportPath,
+  ensureReportDocumentsTable,
+  findPrimaryCeoUserId,
+  getOwnedDocument,
+  insertReportDocument,
+  listReportDocuments,
+  reportsUploadDir,
+} from "./report-documents.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
@@ -54,6 +71,18 @@ const PORT = Number(process.env.PORT || 3001);
 const uploadsRoot = path.join(__dirname, "..", "uploads");
 const chatUploadsDir = path.join(uploadsRoot, "chat");
 fs.mkdirSync(chatUploadsDir, { recursive: true });
+fs.mkdirSync(reportsUploadDir, { recursive: true });
+
+const reportUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok =
+      /pdf$/i.test(file.mimetype || "") ||
+      /\.pdf$/i.test(file.originalname || "");
+    cb(ok ? null : new Error("Chỉ chấp nhận PDF"), ok);
+  },
+});
 
 const chatUpload = multer({
   storage: multer.diskStorage({
@@ -617,7 +646,8 @@ app.post("/api/checks", async (req, res) => {
         // Chat matrix: worker NG → zone managers; checker NG → CEO only
         if (checkPass === "checker") {
           const ceoRows = await new sql.Request(tx).query(
-            `SELECT UserId FROM dbo.Users WHERE UserType = 'ceo' AND IsActive = 1`,
+            `SELECT UserId FROM dbo.Users
+             WHERE IsActive = 1 AND LOWER(UserType) IN ('ceo', 'admin')`,
           );
           for (const row of ceoRows.recordset) {
             await new sql.Request(tx)
@@ -691,23 +721,43 @@ app.get("/api/tablet/incidents", async (req, res) => {
     const pool = await getPool();
     const request = pool.request();
     const filters = [];
-    if (zoneId) {
-      request.input("zoneId", sql.Int, zoneId);
-      filters.push("m.ZoneId = @zoneId");
-    }
     if (userId) {
       request.input("userId", sql.Int, userId);
-      filters.push(
-        `(EXISTS (
-           SELECT 1 FROM dbo.UserMachineAssignments uma
-           WHERE uma.UserId = @userId AND uma.MachineId = m.MachineId
-         )
-         OR dc.EmployeeId = @userId
+      // Luôn giữ phòng user tham gia / đã nộp (mọi zone) — DM gắn sau; không mất khi đổi bộ phận
+      const ownOrAssigned = `(
+         dc.EmployeeId = @userId
          OR EXISTS (
            SELECT 1 FROM dbo.ConversationParticipants cp
            WHERE cp.ConversationId = c.ConversationId AND cp.UserId = @userId
-         ))`,
-      );
+         )
+         OR EXISTS (
+           SELECT 1 FROM dbo.UserMachineAssignments uma
+           WHERE uma.UserId = @userId AND uma.MachineId = m.MachineId
+         )
+       )`;
+      if (zoneId) {
+        request.input("zoneId", sql.Int, zoneId);
+        // own threads mọi zone + máy được gán trong zone đang xem
+        filters.push(`(
+          dc.EmployeeId = @userId
+          OR EXISTS (
+            SELECT 1 FROM dbo.ConversationParticipants cp
+            WHERE cp.ConversationId = c.ConversationId AND cp.UserId = @userId
+          )
+          OR (
+            m.ZoneId = @zoneId
+            AND EXISTS (
+              SELECT 1 FROM dbo.UserMachineAssignments uma
+              WHERE uma.UserId = @userId AND uma.MachineId = m.MachineId
+            )
+          )
+        )`);
+      } else {
+        filters.push(ownOrAssigned);
+      }
+    } else if (zoneId) {
+      request.input("zoneId", sql.Int, zoneId);
+      filters.push("m.ZoneId = @zoneId");
     }
 
     const r = await request.query(
@@ -771,6 +821,8 @@ app.get("/api/tablet/incidents", async (req, res) => {
           return {
             incidentId: String(row.incidentId),
             conversationId: row.conversationId ? String(row.conversationId) : null,
+            conversationKind: "incident",
+            peerUserType: null,
             isActive,
             isOpen,
             chatLocked:
@@ -805,6 +857,80 @@ app.get("/api/tablet/incidents", async (req, res) => {
 
         const readerId = Number(req.query.userId || 0);
         if (readerId) {
+          // Direct DM (Checker↔CEO / …) — hiện trong bubble tablet cùng list sự cố
+          const dm = await pool
+            .request()
+            .input("userId", sql.Int, readerId)
+            .query(
+              `SELECT
+                  c.ConversationId AS conversationId,
+                  c.IsActive AS isActive,
+                  peer.Username AS peerUsername,
+                  peer.UserType AS peerUserType,
+                  lastMsg.MessageText AS lastMessage,
+                  lastMsg.CreatedAt AS lastMessageAt,
+                  ISNULL(msgCount.Cnt, 0) AS messageCount,
+                  ISNULL(lastMsg.CreatedAt, GETDATE()) AS lastActivityAt
+               FROM dbo.Conversations c
+               INNER JOIN dbo.ConversationParticipants me
+                 ON me.ConversationId = c.ConversationId AND me.UserId = @userId
+               OUTER APPLY (
+                 SELECT TOP 1 u.Username, u.UserType
+                 FROM dbo.ConversationParticipants cp
+                 INNER JOIN dbo.Users u ON u.UserId = cp.UserId
+                 WHERE cp.ConversationId = c.ConversationId AND cp.UserId <> @userId
+                 ORDER BY cp.ParticipationId
+               ) peer
+               OUTER APPLY (
+                 SELECT TOP 1 msg.MessageText, msg.CreatedAt
+                 FROM dbo.Messages msg
+                 WHERE msg.ConversationId = c.ConversationId
+                 ORDER BY msg.CreatedAt DESC, msg.MessageId DESC
+               ) lastMsg
+               OUTER APPLY (
+                 SELECT COUNT(*) AS Cnt FROM dbo.Messages msg2
+                 WHERE msg2.ConversationId = c.ConversationId
+               ) msgCount
+               WHERE c.ConversationKind = 'direct'`,
+            );
+          for (const d of dm.recordset) {
+            const isActive = !!(d.isActive === true || d.isActive === 1);
+            const peerName = d.peerUsername || "CEO";
+            const peerType = normalizeUserType(d.peerUserType || "ceo");
+            rows.push({
+              incidentId: `c-${d.conversationId}`,
+              conversationId: String(d.conversationId),
+              conversationKind: "direct",
+              peerUserType: peerType,
+              isActive,
+              isOpen: isActive,
+              chatLocked: !isActive,
+              incidentStatus: isActive ? "open" : "closed",
+              reason: peerType === "ceo" ? "Chat với CEO" : `Chat với ${peerName}`,
+              imageUrl: null,
+              machineId: "",
+              deviceCode: peerName,
+              deviceName: peerName,
+              zoneId: null,
+              zoneCode: null,
+              zoneName: null,
+              checkedBy: null,
+              sessionDate: null,
+              checkedAt: null,
+              shiftCode: null,
+              shiftLabel: null,
+              lastMessage: d.lastMessage || null,
+              lastMessageAt: d.lastMessageAt
+                ? new Date(d.lastMessageAt).toISOString()
+                : null,
+              lastActivityAt: d.lastActivityAt
+                ? new Date(d.lastActivityAt).toISOString()
+                : null,
+              messageCount: d.messageCount || 0,
+              unreadCount: 0,
+            });
+          }
+
           const convIds = rows
             .map((x) => x.conversationId)
             .filter(Boolean)
@@ -814,6 +940,15 @@ app.get("/api/tablet/incidents", async (req, res) => {
             const cid = row.conversationId ? Number(row.conversationId) : 0;
             row.unreadCount = unreadMap.get(cid) || 0;
           }
+
+          rows.sort((a, b) => {
+            const ao = a.isOpen ? 0 : 1;
+            const bo = b.isOpen ? 0 : 1;
+            if (ao !== bo) return ao - bo;
+            const at = a.lastActivityAt || "";
+            const bt = b.lastActivityAt || "";
+            return bt.localeCompare(at);
+          });
         }
         return rows;
       })(),
@@ -827,6 +962,14 @@ app.get("/api/tablet/incidents", async (req, res) => {
 /** Tin nhắn cùng thread với Web Manager */
 app.get("/api/tablet/incidents/:id/messages", async (req, res) => {
   try {
+    const rawId = String(req.params.id || "");
+    // Direct DM encoded as c-{conversationId}
+    if (rawId.startsWith("c-")) {
+      const conversationId = Number(rawId.slice(2));
+      if (!conversationId) return res.status(400).json({ error: "conversationId không hợp lệ" });
+      req.params.id = String(conversationId);
+      return tabletConversationMessagesGet(req, res);
+    }
     const incidentId = Number(req.params.id);
     const pool = await getPool();
     const r = await pool
@@ -884,8 +1027,79 @@ app.get("/api/tablet/incidents/:id/messages", async (req, res) => {
   }
 });
 
+async function tabletConversationMessagesGet(req, res) {
+  try {
+    const conversationId = Number(req.params.id);
+    const userId = Number(req.query.userId || 0);
+    if (!conversationId) return res.status(400).json({ error: "conversationId không hợp lệ" });
+    const pool = await getPool();
+    if (userId) {
+      const part = await isParticipant(pool, conversationId, userId);
+      if (!part) return res.status(403).json({ error: "Bạn không thuộc phòng chat này" });
+    }
+    const r = await pool
+      .request()
+      .input("conversationId", sql.BigInt, conversationId)
+      .query(
+        `SELECT m.MessageId AS id,
+                m.MessageText AS text,
+                m.MessageType AS messageType,
+                m.MediaUrl AS mediaUrl,
+                m.SourceLang AS sourceLang,
+                m.CreatedAt AS createdAt,
+                u.UserId AS senderId,
+                u.Username AS senderName,
+                u.UserType AS sender
+         FROM dbo.Messages m
+         INNER JOIN dbo.Users u ON u.UserId = m.SenderId
+         WHERE m.ConversationId = @conversationId
+         ORDER BY m.CreatedAt ASC, m.MessageId ASC`,
+      );
+    const ids = r.recordset.map((row) => row.id);
+    /** @type {Record<string, Partial<Record<'vi'|'en'|'ko', string>>>} */
+    const trMap = {};
+    if (ids.length) {
+      const tr = await pool.request().query(
+        `SELECT MessageId, TargetLang, TranslatedText
+         FROM dbo.MessageTranslations
+         WHERE MessageId IN (${ids.map((id) => Number(id)).join(",")})`,
+      );
+      for (const t of tr.recordset) {
+        const key = String(t.MessageId);
+        if (!trMap[key]) trMap[key] = {};
+        trMap[key][t.TargetLang] = t.TranslatedText;
+      }
+    }
+    res.json(
+      r.recordset.map((row) => ({
+        id: String(row.id),
+        text: row.text,
+        messageType: row.messageType || "text",
+        mediaUrl: row.mediaUrl || null,
+        sourceLang: row.sourceLang || null,
+        sender: row.messageType === "system" ? "system" : normalizeUserType(row.sender),
+        senderName: row.senderName,
+        createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
+        translations: trMap[String(row.id)] || {},
+      })),
+    );
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+}
+
+app.get("/api/tablet/conversations/:id/messages", tabletConversationMessagesGet);
+
 app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
   try {
+    const rawId = String(req.params.id || "");
+    if (rawId.startsWith("c-")) {
+      const conversationId = Number(rawId.slice(2));
+      if (!conversationId) return res.status(400).json({ error: "conversationId không hợp lệ" });
+      req.params.id = String(conversationId);
+      return tabletConversationMessagesPost(req, res);
+    }
     const incidentId = Number(req.params.id);
     const text = String(req.body?.text || "").trim();
     const senderUserId = Number(req.body?.userId || 0);
@@ -1052,10 +1266,116 @@ app.post("/api/tablet/incidents/:id/messages", async (req, res) => {
   }
 });
 
-/** KPI ca hiện tại — Phòng điều hành */
-app.get("/api/manager/kpis", async (_req, res) => {
+async function tabletConversationMessagesPost(req, res) {
   try {
+    const conversationId = Number(req.params.id);
+    const text = String(req.body?.text || "").trim();
+    const senderUserId = Number(req.body?.userId || 0);
+    if (!conversationId) return res.status(400).json({ error: "conversationId không hợp lệ" });
+    if (!senderUserId) return res.status(400).json({ error: "Tablet phải gửi kèm userId" });
+
     const pool = await getPool();
+    const user = await loadUser(pool, senderUserId);
+    if (!user) return res.status(401).json({ error: "User không hợp lệ" });
+    if (
+      user.userType !== USER_TYPES.WORKER &&
+      user.userType !== USER_TYPES.CHECKER
+    ) {
+      return res.status(403).json({ error: "Chỉ worker/checker gửi qua API này" });
+    }
+
+    const gate = await assertCanWriteConversation(pool, user, conversationId);
+    if (!gate.ok) return res.status(403).json({ error: gate.error });
+
+    const messageType = String(req.body?.messageType || "text").toLowerCase();
+    const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).slice(0, 500) : null;
+    if (messageType === "image" && !mediaUrl) {
+      return res.status(400).json({ error: "Tin ảnh cần mediaUrl" });
+    }
+    if (messageType !== "text" && messageType !== "image") {
+      return res.status(400).json({ error: "messageType phải là text hoặc image" });
+    }
+    if (messageType === "text" && !text) {
+      return res.status(400).json({ error: "Thiếu nội dung tin nhắn" });
+    }
+
+    const displayText = text || (messageType === "image" ? "[image]" : "");
+    const sourceLang = resolveSourceLang(req.body?.sourceLang, displayText);
+    const inserted = await pool
+      .request()
+      .input("conversationId", sql.BigInt, conversationId)
+      .input("userId", sql.Int, senderUserId)
+      .input("text", sql.NVarChar(sql.MAX), displayText)
+      .input("messageType", sql.VarChar(20), messageType)
+      .input("mediaUrl", sql.NVarChar(500), mediaUrl)
+      .input("sourceLang", sql.VarChar(5), sourceLang)
+      .query(
+        `INSERT INTO dbo.Messages (ConversationId, SenderId, MessageText, MessageType, MediaUrl, SourceLang, CreatedAt)
+         OUTPUT INSERTED.MessageId, INSERTED.CreatedAt, INSERTED.SourceLang, INSERTED.MediaUrl, INSERTED.MessageType
+         VALUES (@conversationId, @userId, @text, @messageType, @mediaUrl, @sourceLang, GETDATE())`,
+      );
+    const msg = inserted.recordset[0];
+    const participants = await participantUserIds(pool, conversationId);
+    const messagePayload = {
+      id: String(msg.MessageId),
+      text: displayText,
+      sourceLang: msg.SourceLang || sourceLang,
+      sender: user.userType,
+      senderName: user.username,
+      messageType,
+      mediaUrl: msg.MediaUrl || mediaUrl,
+      createdAt: new Date(msg.CreatedAt).toISOString(),
+      translations: {},
+    };
+    emitMessageNew({
+      incidentId: null,
+      conversationId,
+      zoneId: null,
+      message: messagePayload,
+      participantUserIds: participants,
+      preview: {
+        lastMessage: messageType === "image" ? "[ảnh]" : displayText,
+        lastMessageAt: messagePayload.createdAt,
+        lastActivityAt: messagePayload.createdAt,
+        sender: messagePayload.sender,
+        senderName: user.username,
+      },
+    });
+    void (async () => {
+      try {
+        await sendChatPush({
+          userIds: participants,
+          excludeUserId: senderUserId,
+          title: `Chat · ${user.username}`,
+          body: (messageType === "image" ? "[ảnh]" : displayText).slice(0, 120),
+          data: {
+            type: "chat",
+            conversationId: String(conversationId),
+            incidentId: `c-${conversationId}`,
+          },
+        });
+      } catch (e) {
+        console.warn("[push]", e.message);
+      }
+    })();
+    res.status(201).json(messagePayload);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+}
+
+app.post("/api/tablet/conversations/:id/messages", tabletConversationMessagesPost);
+
+/** KPI ca hiện tại — scoped theo userId (M: zone+worker; CEO: plant) */
+app.get("/api/manager/kpis", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem KPI" });
+
     const shifts = await pool.request().query(
       `SELECT ShiftId, ShiftCode, ShiftName, FormOpenTime, FormDeadlineTime FROM dbo.Shifts`,
     );
@@ -1063,21 +1383,31 @@ app.get("/api/manager/kpis", async (_req, res) => {
     if (!shift) return res.status(404).json({ error: "Chưa có ca trong DB" });
 
     const date = todayIso();
-    const totalR = await pool.request().query(`SELECT COUNT(*) AS total FROM dbo.Machines`);
+    const mScope = machineScopeSql(user.userType);
+    const dcScope = dailyCheckScopeSql(user.userType);
+
+    const totalReq = pool.request();
+    if (user.userType === USER_TYPES.MANAGER) totalReq.input("userId", sql.Int, userId);
+    const totalR = await totalReq.query(
+      `SELECT COUNT(*) AS total FROM dbo.Machines m WHERE 1 = 1 ${mScope}`,
+    );
     const total = totalR.recordset[0].total || 0;
 
-    const counts = await pool
+    const countsReq = pool
       .request()
       .input("date", sql.Date, date)
-      .input("shiftId", sql.Int, shift.ShiftId)
-      .query(
-        `SELECT
-           SUM(CASE WHEN CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
-           SUM(CASE WHEN CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
-           SUM(CASE WHEN CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing
-         FROM dbo.DailyChecks
-         WHERE CheckDate = @date AND ShiftId = @shiftId`,
-      );
+      .input("shiftId", sql.Int, shift.ShiftId);
+    if (user.userType === USER_TYPES.MANAGER) countsReq.input("userId", sql.Int, userId);
+    const counts = await countsReq.query(
+      `SELECT
+         SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
+         SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
+         SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing
+       FROM dbo.DailyChecks dc
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       WHERE dc.CheckDate = @date AND dc.ShiftId = @shiftId
+       ${dcScope}`,
+    );
 
     const ok = counts.recordset[0].ok || 0;
     const ng = counts.recordset[0].ng || 0;
@@ -1134,26 +1464,35 @@ function eachDateIso(from, to) {
  * @param {object[]} shifts
  * @param {string} date YYYY-MM-DD
  * @param {string|null} shiftCodeFilter DAY|NIGHT|null
+ * @param {{ userId: number, userType: string }} viewer
  */
-async function buildDayReport(pool, shifts, date, shiftCodeFilter) {
+async function buildDayReport(pool, shifts, date, shiftCodeFilter, viewer) {
   const today = todayIso();
   const isToday = date === today;
   const filterShift = shiftCodeFilter
     ? shifts.find((s) => s.ShiftCode === shiftCodeFilter)
     : null;
 
+  const passJoin = dailyCheckPassJoinSql(viewer.userType);
+  const mScope = machineScopeSql(viewer.userType);
+
   const req = pool.request().input("date", sql.Date, date);
+  if (viewer.userType === USER_TYPES.MANAGER) {
+    req.input("userId", sql.Int, viewer.userId);
+  }
   let shiftJoin = `
          LEFT JOIN dbo.DailyChecks dc
            ON dc.MachineId = m.MachineId
-          AND dc.CheckDate = @date`;
+          AND dc.CheckDate = @date
+          ${passJoin}`;
   if (filterShift) {
     req.input("shiftId", sql.Int, filterShift.ShiftId);
     shiftJoin = `
          LEFT JOIN dbo.DailyChecks dc
            ON dc.MachineId = m.MachineId
           AND dc.CheckDate = @date
-          AND dc.ShiftId = @shiftId`;
+          AND dc.ShiftId = @shiftId
+          ${passJoin}`;
   }
 
   const r = await req.query(
@@ -1181,6 +1520,7 @@ async function buildDayReport(pool, shifts, date, shiftCodeFilter) {
      ${shiftJoin}
      LEFT JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
      LEFT JOIN dbo.TaskIncidents ti ON ti.CheckId = dc.CheckId
+     WHERE 1 = 1 ${mScope}
      ORDER BY
        CASE
          WHEN dc.CheckId IS NULL THEN 0
@@ -1265,10 +1605,15 @@ async function buildDayReport(pool, shifts, date, shiftCodeFilter) {
   return { summary, machines };
 }
 
-/** Bao cao thiet bi theo ngay (?date=YYYY-MM-DD&shift=DAY|NIGHT). Mac dinh = hom nay. */
+/** Bao cao thiet bi theo ngay (?date=YYYY-MM-DD&shift=DAY|NIGHT&userId=). Mac dinh = hom nay. */
 app.get("/api/manager/report-machines", async (req, res) => {
   try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem báo cáo" });
+
     const shifts = await pool.request().query(
       `SELECT ShiftId, ShiftCode, ShiftName, FormOpenTime, FormDeadlineTime FROM dbo.Shifts`,
     );
@@ -1281,7 +1626,13 @@ app.get("/api/manager/report-machines", async (req, res) => {
     const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) ? dateRaw : today;
     const shiftCodeFilter = parseShiftFilter(req.query.shift);
 
-    const report = await buildDayReport(pool, shifts.recordset, date, shiftCodeFilter);
+    const report = await buildDayReport(
+      pool,
+      shifts.recordset,
+      date,
+      shiftCodeFilter,
+      user,
+    );
     res.json(report);
   } catch (err) {
     console.error(err);
@@ -1289,10 +1640,15 @@ app.get("/api/manager/report-machines", async (req, res) => {
   }
 });
 
-/** Báo cáo khoảng ngày (?from=&to=&shift=DAY|NIGHT) — tổng hợp + từng ngày (pad đủ máy). */
+/** Báo cáo khoảng ngày (?from=&to=&shift=DAY|NIGHT&userId=) — tổng hợp + từng ngày (pad đủ máy). */
 app.get("/api/manager/report-range", async (req, res) => {
   try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem báo cáo" });
+
     const shifts = await pool.request().query(
       `SELECT ShiftId, ShiftCode, ShiftName, FormOpenTime, FormDeadlineTime FROM dbo.Shifts`,
     );
@@ -1320,7 +1676,9 @@ app.get("/api/manager/report-range", async (req, res) => {
 
     const days = [];
     for (const date of dates) {
-      days.push(await buildDayReport(pool, shifts.recordset, date, shiftCodeFilter));
+      days.push(
+        await buildDayReport(pool, shifts.recordset, date, shiftCodeFilter, user),
+      );
     }
 
     const byDay = days.map((d) => ({
@@ -1399,43 +1757,36 @@ app.get("/api/manager/report-range", async (req, res) => {
   }
 });
 
-/** Danh sách sự cố NG — ?date=YYYY-MM-DD lọc theo ngày kiểm; không có date = tất cả */
+/** Danh sách sự cố NG — ?userId= bắt buộc; ?date=YYYY-MM-DD lọc theo ngày kiểm */
 app.get("/api/manager/incidents", async (req, res) => {
   try {
     const pool = await getPool();
     const dateRaw = String(req.query.date || "").trim().slice(0, 10);
     const hasDate = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw);
     const userId = Number(req.query.userId || 0);
+    if (!userId) {
+      return res.status(400).json({ error: "Thiếu userId để lọc sự cố theo phạm vi" });
+    }
 
-    const request = pool.request();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) {
+      return res.status(403).json({ error: "Chỉ manager/ceo xem danh sách sự cố" });
+    }
+
+    const request = pool.request().input("userId", sql.Int, userId);
     const whereParts = [];
     if (hasDate) {
       request.input("date", sql.Date, dateRaw);
       whereParts.push("dc.CheckDate = @date");
     }
 
-    let userType = null;
-    if (userId) {
-      request.input("userId", sql.Int, userId);
-      const ut = await pool
-        .request()
-        .input("userId", sql.Int, userId)
-        .query(`SELECT UserType FROM dbo.Users WHERE UserId = @userId`);
-      userType = normalizeUserType(ut.recordset[0]?.UserType);
-    }
-
     // Manager: only worker-pass incidents in assigned zones. CEO: all.
-    if (userType === USER_TYPES.MANAGER) {
-      whereParts.push("dc.CheckPass = 'worker'");
+    if (user.userType === USER_TYPES.MANAGER) {
+      whereParts.push("ISNULL(dc.CheckPass, 'worker') = 'worker'");
       whereParts.push(`EXISTS (
         SELECT 1 FROM dbo.UserZoneAssignments uza
         WHERE uza.UserId = @userId AND uza.ZoneId = m.ZoneId
       )`);
-    } else if (userType === USER_TYPES.CEO) {
-      // CEO sees both passes
-    } else {
-      // Default legacy: worker pass only (safe for unknown)
-      whereParts.push("ISNULL(dc.CheckPass, 'worker') = 'worker'");
     }
 
     const where = whereParts.length ? `WHERE ${whereParts.join(" AND ")}` : "";
@@ -1658,7 +2009,7 @@ app.get("/api/manager/conversations", async (req, res) => {
   }
 });
 
-/** Create or get direct M↔CEO conversation */
+/** Create or get direct conversation for allowed pairs: M↔CEO, C↔CEO */
 app.post("/api/chat/direct", async (req, res) => {
   try {
     const userId = Number(req.body?.userId || 0);
@@ -1676,8 +2027,13 @@ app.post("/api/chat/direct", async (req, res) => {
     if (!canChat(me.userType, peer.userType)) {
       return res.status(403).json({ error: "Hai vai trò này không được chat trực tiếp" });
     }
-    if (!isWebRole(me.userType) || !isWebRole(peer.userType)) {
-      return res.status(403).json({ error: "Chat nội bộ chỉ giữa manager và CEO" });
+    // Direct DM: M↔CEO (web) và C↔CEO (tablet checker ↔ web CEO). Không mở W↔M qua DM.
+    const allowedDirect =
+      (isWebRole(me.userType) && isWebRole(peer.userType)) ||
+      (me.userType === USER_TYPES.CHECKER && peer.userType === USER_TYPES.CEO) ||
+      (me.userType === USER_TYPES.CEO && peer.userType === USER_TYPES.CHECKER);
+    if (!allowedDirect) {
+      return res.status(403).json({ error: "Chat trực tiếp chỉ M↔CEO hoặc Checker↔CEO" });
     }
 
     const existing = await pool
@@ -1723,27 +2079,37 @@ app.post("/api/chat/direct", async (req, res) => {
   }
 });
 
-/** List CEOs or managers available for DM (opposite web role) */
+/** List peers for DM: Manager→CEO; CEO→Manager+Checker; Checker→CEO */
 app.get("/api/chat/direct-peers", async (req, res) => {
   try {
     const userId = Number(req.query.userId || 0);
     if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
     const me = await loadUser(pool, userId);
-    if (!me || !isWebRole(me.userType)) {
-      return res.status(403).json({ error: "Chỉ manager/ceo" });
+    if (!me) return res.status(401).json({ error: "User không hợp lệ" });
+
+    let allowedPeerTypes = [];
+    if (me.userType === USER_TYPES.CEO) {
+      allowedPeerTypes = [USER_TYPES.MANAGER, USER_TYPES.CHECKER];
+    } else if (me.userType === USER_TYPES.MANAGER) {
+      allowedPeerTypes = [USER_TYPES.CEO];
+    } else if (me.userType === USER_TYPES.CHECKER) {
+      allowedPeerTypes = [USER_TYPES.CEO];
+    } else {
+      return res.status(403).json({ error: "Vai trò này không dùng chat trực tiếp" });
     }
-    const peerType =
-      me.userType === USER_TYPES.CEO ? USER_TYPES.MANAGER : USER_TYPES.CEO;
+
+    const typeList = allowedPeerTypes.map((t) => `'${t}'`).join(",");
     const r = await pool
       .request()
-      .input("peerType", sql.VarChar(20), peerType)
       .input("userId", sql.Int, userId)
       .query(
         `SELECT UserId AS userId, Username AS username, UserType AS userType
          FROM dbo.Users
-         WHERE IsActive = 1 AND UserType = @peerType AND UserId <> @userId
-         ORDER BY Username`,
+         WHERE IsActive = 1 AND UserType IN (${typeList}) AND UserId <> @userId
+         ORDER BY
+           CASE UserType WHEN 'ceo' THEN 0 WHEN 'manager' THEN 1 WHEN 'checker' THEN 2 ELSE 9 END,
+           Username`,
       );
     res.json(
       r.recordset.map((row) => ({
@@ -1967,7 +2333,14 @@ app.post("/api/manager/conversations/:id/messages", async (req, res) => {
 app.get("/api/manager/incidents/:id/messages", async (req, res) => {
   try {
     const incidentId = Number(req.params.id);
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem tin nhắn" });
+    const gate = await assertCanReadIncident(pool, user, incidentId);
+    if (!gate.ok) return res.status(403).json({ error: gate.error });
+
     const r = await pool
       .request()
       .input("incidentId", sql.BigInt, incidentId)
@@ -2227,27 +2600,26 @@ app.post("/api/manager/messages/:messageId/translate", async (req, res) => {
 app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
   try {
     const incidentId = Number(req.params.id);
+    const userId = Number(req.body?.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo resolve" });
+    const gate = await assertCanResolveIncident(pool, user, incidentId);
+    if (!gate.ok) {
+      const status = gate.error === "Không tìm thấy sự cố" ? 404
+        : gate.error === "Sự cố đã resolved" ? 409
+        : 403;
+      return res.status(status).json({ error: gate.error });
+    }
+
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
-      const cur = await new sql.Request(tx)
-        .input("incidentId", sql.BigInt, incidentId)
-        .query(
-          `SELECT ti.IncidentId, ti.IncidentStatus, dc.MachineId, c.ConversationId
-           FROM dbo.TaskIncidents ti
-           INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
-           LEFT JOIN dbo.Conversations c ON c.IncidentId = ti.IncidentId
-           WHERE ti.IncidentId = @incidentId`,
-        );
-      const row = cur.recordset[0];
+      const row = gate.meta;
       if (!row) {
         await tx.rollback();
         return res.status(404).json({ error: "Không tìm thấy sự cố" });
-      }
-      if (row.IncidentStatus === "resolved") {
-        await tx.rollback();
-        return res.status(409).json({ error: "Sự cố đã resolved" });
       }
 
       await new sql.Request(tx)
@@ -2288,11 +2660,7 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
 
       await tx.commit();
 
-      const zoneR = await pool
-        .request()
-        .input("machineId", sql.Int, row.MachineId)
-        .query(`SELECT ZoneId FROM dbo.Machines WHERE MachineId = @machineId`);
-      const zoneId = zoneR.recordset[0]?.ZoneId;
+      const zoneId = row.ZoneId;
       const participants = row.ConversationId
         ? await participantUserIds(pool, row.ConversationId)
         : [];
@@ -2339,15 +2707,25 @@ app.post("/api/manager/incidents/:id/resolve", async (req, res) => {
   }
 });
 
-/** Dashboard stats for date range */
+/** Dashboard stats for date range — ?userId= bắt buộc */
 app.get("/api/manager/dashboard-stats", async (req, res) => {
   try {
     const from = String(req.query.from || todayIso()).slice(0, 10);
     const to = String(req.query.to || todayIso()).slice(0, 10);
     const grain = String(req.query.grain || "day").toLowerCase();
     const grainSafe = grain === "month" || grain === "week" ? grain : "day";
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
 
     const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem dashboard" });
+
+    const dcScope = dailyCheckScopeSql(user.userType);
+    const bindUser = (r) => {
+      if (user.userType === USER_TYPES.MANAGER) r.input("userId", sql.Int, userId);
+      return r;
+    };
 
     const bucketExpr =
       grainSafe === "month"
@@ -2356,69 +2734,68 @@ app.get("/api/manager/dashboard-stats", async (req, res) => {
           ? `CONVERT(varchar(10), DATEADD(day, 1 - DATEPART(weekday, dc.CheckDate), dc.CheckDate), 23)`
           : `CONVERT(varchar(10), dc.CheckDate, 23)`;
 
-    const seriesR = await pool
-      .request()
-      .input("from", sql.Date, from)
-      .input("to", sql.Date, to)
-      .query(
-        `SELECT
-            ${bucketExpr} AS bucket,
-            SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
-            SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
-            SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing
-         FROM dbo.DailyChecks dc
-         WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
-         GROUP BY ${bucketExpr}
-         ORDER BY bucket`,
-      );
+    const seriesR = await bindUser(
+      pool.request().input("from", sql.Date, from).input("to", sql.Date, to),
+    ).query(
+      `SELECT
+          ${bucketExpr} AS bucket,
+          SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
+          SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
+          SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing
+       FROM dbo.DailyChecks dc
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
+       ${dcScope}
+       GROUP BY ${bucketExpr}
+       ORDER BY bucket`,
+    );
 
-    const totalsR = await pool
-      .request()
-      .input("from", sql.Date, from)
-      .input("to", sql.Date, to)
-      .query(
-        `SELECT
-            SUM(CASE WHEN CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
-            SUM(CASE WHEN CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
-            SUM(CASE WHEN CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing,
-            COUNT(*) AS total
-         FROM dbo.DailyChecks
-         WHERE CheckDate >= @from AND CheckDate <= @to`,
-      );
+    const totalsR = await bindUser(
+      pool.request().input("from", sql.Date, from).input("to", sql.Date, to),
+    ).query(
+      `SELECT
+          SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
+          SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
+          SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing,
+          COUNT(*) AS total
+       FROM dbo.DailyChecks dc
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
+       ${dcScope}`,
+    );
 
-    const zoneR = await pool
-      .request()
-      .input("from", sql.Date, from)
-      .input("to", sql.Date, to)
-      .query(
-        `SELECT
-            z.ZoneCode AS zoneCode,
-            z.ZoneName AS zoneName,
-            SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
-            SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
-            SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing,
-            COUNT(*) AS total
-         FROM dbo.DailyChecks dc
-         INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
-         INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
-         WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
-         GROUP BY z.ZoneCode, z.ZoneName
-         ORDER BY z.ZoneCode`,
-      );
+    const zoneR = await bindUser(
+      pool.request().input("from", sql.Date, from).input("to", sql.Date, to),
+    ).query(
+      `SELECT
+          z.ZoneCode AS zoneCode,
+          z.ZoneName AS zoneName,
+          SUM(CASE WHEN dc.CheckStatus = 'OK' THEN 1 ELSE 0 END) AS ok,
+          SUM(CASE WHEN dc.CheckStatus = 'NG' THEN 1 ELSE 0 END) AS ng,
+          SUM(CASE WHEN dc.CheckStatus = 'MISSING' THEN 1 ELSE 0 END) AS missing,
+          COUNT(*) AS total
+       FROM dbo.DailyChecks dc
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+       WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
+       ${dcScope}
+       GROUP BY z.ZoneCode, z.ZoneName
+       ORDER BY z.ZoneCode`,
+    );
 
-    const incR = await pool
-      .request()
-      .input("from", sql.Date, from)
-      .input("to", sql.Date, to)
-      .query(
-        `SELECT
-            SUM(CASE WHEN ti.IncidentStatus = 'pending' THEN 1 ELSE 0 END) AS pending,
-            SUM(CASE WHEN ti.IncidentStatus = 'processing' THEN 1 ELSE 0 END) AS processing,
-            SUM(CASE WHEN ti.IncidentStatus = 'resolved' THEN 1 ELSE 0 END) AS resolved
-         FROM dbo.TaskIncidents ti
-         INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
-         WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to`,
-      );
+    const incR = await bindUser(
+      pool.request().input("from", sql.Date, from).input("to", sql.Date, to),
+    ).query(
+      `SELECT
+          SUM(CASE WHEN ti.IncidentStatus = 'pending' THEN 1 ELSE 0 END) AS pending,
+          SUM(CASE WHEN ti.IncidentStatus = 'processing' THEN 1 ELSE 0 END) AS processing,
+          SUM(CASE WHEN ti.IncidentStatus = 'resolved' THEN 1 ELSE 0 END) AS resolved
+       FROM dbo.TaskIncidents ti
+       INNER JOIN dbo.DailyChecks dc ON dc.CheckId = ti.CheckId
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
+       ${dcScope}`,
+    );
 
     const t = totalsR.recordset[0] || {};
     const ok = t.ok || 0;
@@ -2463,38 +2840,44 @@ app.get("/api/manager/dashboard-stats", async (req, res) => {
   }
 });
 
-/** Inspection log (DailyChecks history) */
+/** Inspection log (DailyChecks history) — ?userId= bắt buộc */
 app.get("/api/manager/inspection-log", async (req, res) => {
   try {
     const from = String(req.query.from || todayIso()).slice(0, 10);
     const to = String(req.query.to || todayIso()).slice(0, 10);
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
     const pool = await getPool();
-    const r = await pool
-      .request()
-      .input("from", sql.Date, from)
-      .input("to", sql.Date, to)
-      .query(
-        `SELECT
-            dc.CheckId AS checkId,
-            CONVERT(varchar(10), dc.CheckDate, 23) AS sessionDate,
-            m.MachineCode AS deviceCode,
-            m.MachineName AS deviceName,
-            z.ZoneCode AS zoneCode,
-            z.ZoneName AS zoneName,
-            dc.CheckStatus AS checkStatus,
-            dc.CheckedBy AS checkedBy,
-            dc.SubmittedAt AS checkedAt,
-            s.ShiftCode AS shiftCode,
-            s.ShiftName AS shiftLabel,
-            ti.ErrorDescription AS reason
-         FROM dbo.DailyChecks dc
-         INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
-         INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
-         INNER JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
-         LEFT JOIN dbo.TaskIncidents ti ON ti.CheckId = dc.CheckId
-         WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
-         ORDER BY dc.CheckDate DESC, dc.SubmittedAt DESC, m.MachineCode`,
-      );
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem nhật ký" });
+
+    const dcScope = dailyCheckScopeSql(user.userType);
+    const request = pool.request().input("from", sql.Date, from).input("to", sql.Date, to);
+    if (user.userType === USER_TYPES.MANAGER) request.input("userId", sql.Int, userId);
+
+    const r = await request.query(
+      `SELECT
+          dc.CheckId AS checkId,
+          CONVERT(varchar(10), dc.CheckDate, 23) AS sessionDate,
+          m.MachineCode AS deviceCode,
+          m.MachineName AS deviceName,
+          z.ZoneCode AS zoneCode,
+          z.ZoneName AS zoneName,
+          dc.CheckStatus AS checkStatus,
+          dc.CheckedBy AS checkedBy,
+          dc.SubmittedAt AS checkedAt,
+          s.ShiftCode AS shiftCode,
+          s.ShiftName AS shiftLabel,
+          ti.ErrorDescription AS reason
+       FROM dbo.DailyChecks dc
+       INNER JOIN dbo.Machines m ON m.MachineId = dc.MachineId
+       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+       INNER JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
+       LEFT JOIN dbo.TaskIncidents ti ON ti.CheckId = dc.CheckId
+       WHERE dc.CheckDate >= @from AND dc.CheckDate <= @to
+       ${dcScope}
+       ORDER BY dc.CheckDate DESC, dc.SubmittedAt DESC, m.MachineCode`,
+    );
 
     res.json(
       r.recordset.map((row) => ({
@@ -2608,11 +2991,517 @@ app.post("/api/chat/mark-read", async (req, res) => {
   }
 });
 
+function parseReportMeta(body = {}) {
+  const direction = String(body.direction || "exported").toLowerCase();
+  const source = String(body.source || "manager_report").toLowerCase();
+  return {
+    direction: ["exported", "sent", "received"].includes(direction) ? direction : "exported",
+    source: ["manager_report", "checker_report", "manual_upload"].includes(source)
+      ? source
+      : "manager_report",
+    periodKind: body.periodKind ? String(body.periodKind).slice(0, 20) : null,
+    periodLabel: body.periodLabel ? String(body.periodLabel).slice(0, 100) : null,
+    dateFrom: /^\d{4}-\d{2}-\d{2}$/.test(String(body.dateFrom || ""))
+      ? String(body.dateFrom).slice(0, 10)
+      : null,
+    dateTo: /^\d{4}-\d{2}-\d{2}$/.test(String(body.dateTo || ""))
+      ? String(body.dateTo).slice(0, 10)
+      : null,
+    shiftCode: body.shiftCode ? String(body.shiftCode).toUpperCase().slice(0, 20) : null,
+    zoneCodes: body.zoneCodes ? String(body.zoneCodes).slice(0, 200) : null,
+  };
+}
+
+/** Thư viện PDF — list theo owner */
+app.get("/api/manager/report-documents", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ manager/ceo xem thư viện PDF" });
+    const direction = req.query.direction ? String(req.query.direction) : undefined;
+    const source = req.query.source ? String(req.query.source) : undefined;
+    const rows = await listReportDocuments(userId, { direction, source });
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Lưu PDF vào thư viện (exported / manual) */
+app.post("/api/manager/report-documents", (req, res) => {
+  reportUpload.single("file")(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message || "Upload thất bại" });
+    try {
+      const userId = Number(req.body?.userId || 0);
+      if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+      if (!req.file?.buffer?.length) return res.status(400).json({ error: "Thiếu file PDF" });
+      const pool = await getPool();
+      const user = await requireWebViewer(pool, userId);
+      if (!user) return res.status(403).json({ error: "Chỉ manager/ceo lưu PDF" });
+
+      const meta = parseReportMeta(req.body);
+      const saved = await insertReportDocument({
+        ownerUserId: userId,
+        direction: meta.direction === "received" ? "exported" : meta.direction,
+        buffer: req.file.buffer,
+        fileName: req.body?.fileName || req.file.originalname || "report.pdf",
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        fromUserType: user.userType,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: meta.source,
+      });
+      res.status(201).json(saved);
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+});
+
+/** Manager gửi báo cáo PDF lên CEO — 1 file, 2 bản ghi (sent + received) */
+app.post("/api/manager/report-documents/send-to-ceo", (req, res) => {
+  reportUpload.single("file")(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message || "Upload thất bại" });
+    try {
+      const userId = Number(req.body?.userId || 0);
+      if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+      if (!req.file?.buffer?.length) return res.status(400).json({ error: "Thiếu file PDF" });
+      const pool = await getPool();
+      const user = await requireWebViewer(pool, userId);
+      if (!user) return res.status(403).json({ error: "Chỉ manager/ceo gửi PDF" });
+      if (user.userType !== USER_TYPES.MANAGER && user.userType !== USER_TYPES.CEO) {
+        return res.status(403).json({ error: "Không có quyền gửi báo cáo" });
+      }
+      if (user.userType === USER_TYPES.CEO) {
+        return res.status(400).json({ error: "CEO không gửi báo cáo lên chính mình — hãy Xuất PDF" });
+      }
+
+      const ceoId = await findPrimaryCeoUserId();
+      if (!ceoId) return res.status(404).json({ error: "Không tìm thấy tài khoản CEO" });
+
+      const meta = parseReportMeta({ ...req.body, direction: "sent", source: "manager_report" });
+      const fileName = req.body?.fileName || req.file.originalname || "report.pdf";
+
+      const sent = await insertReportDocument({
+        ownerUserId: userId,
+        direction: "sent",
+        buffer: req.file.buffer,
+        fileName,
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        toUserId: ceoId,
+        fromUserType: user.userType,
+        toUserType: USER_TYPES.CEO,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: "manager_report",
+      });
+
+      const received = await insertReportDocument({
+        ownerUserId: ceoId,
+        direction: "received",
+        buffer: null,
+        storagePath: sent.storagePath,
+        fileName,
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        toUserId: ceoId,
+        fromUserType: user.userType,
+        toUserType: USER_TYPES.CEO,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: "manager_report",
+      });
+
+      res.status(201).json({ sent, received, toUserId: ceoId });
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+});
+
+/** Tải PDF từ thư viện (chỉ owner) */
+app.get("/api/manager/report-documents/:id/file", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    const documentId = Number(req.params.id);
+    if (!userId || !documentId) {
+      return res.status(400).json({ error: "Thiếu userId hoặc documentId" });
+    }
+    const pool = await getPool();
+    const user = await requireWebViewer(pool, userId);
+    if (!user) return res.status(403).json({ error: "Không có quyền" });
+    const doc = await getOwnedDocument(userId, documentId);
+    if (!doc) return res.status(404).json({ error: "Không tìm thấy tài liệu" });
+    const abs = absoluteReportPath(doc.storagePath);
+    if (!fs.existsSync(abs)) return res.status(404).json({ error: "File không còn trên server" });
+    res.setHeader("Content-Type", doc.contentType || "application/pdf");
+    const safeName = String(doc.fileName || "report.pdf").replace(/["\r\n]/g, "_");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    );
+    res.setHeader("Content-Length", String(fs.statSync(abs).size));
+    fs.createReadStream(abs).pipe(res);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+function parseCheckerPeriod(query = {}) {
+  const modeRaw = String(query.mode || "day").trim().toLowerCase();
+  const mode =
+    modeRaw === "month" || modeRaw === "year" ? modeRaw : "day";
+  const today = new Date();
+  const yyyy = today.getFullYear();
+  const mm = today.getMonth() + 1;
+  const monthRaw = Number(query.month || 0);
+  const yearRaw = Number(query.year || 0);
+  const dateRaw = String(query.date || todayIso()).trim().slice(0, 10);
+  if (mode === "year") {
+    const year = yearRaw >= 2000 && yearRaw <= 3000 ? yearRaw : yyyy;
+    return {
+      mode,
+      dateFrom: `${year}-01-01`,
+      dateTo: `${year}-12-31`,
+      periodLabel: String(year),
+    };
+  }
+  if (mode === "month") {
+    const year = yearRaw >= 2000 && yearRaw <= 3000 ? yearRaw : yyyy;
+    const month = monthRaw >= 1 && monthRaw <= 12 ? monthRaw : mm;
+    const from = new Date(year, month - 1, 1);
+    const to = new Date(year, month, 0);
+    const dateFrom = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, "0")}-${String(from.getDate()).padStart(2, "0")}`;
+    const dateTo = `${to.getFullYear()}-${String(to.getMonth() + 1).padStart(2, "0")}-${String(to.getDate()).padStart(2, "0")}`;
+    return {
+      mode,
+      dateFrom,
+      dateTo,
+      periodLabel: `${String(month).padStart(2, "0")}/${year}`,
+    };
+  }
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) ? dateRaw : todayIso();
+  return { mode, dateFrom: date, dateTo: date, periodLabel: date };
+}
+
+/**
+ * Checker summary — plant-wide (optional zone), supports day/month/year windows.
+ * ?userId=&mode=day|month|year&date=&month=&year=&shift=DAY|NIGHT&zoneId=
+ */
+app.get("/api/tablet/checker-summary", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const user = await loadUser(pool, userId);
+    if (!user || user.userType !== USER_TYPES.CHECKER) {
+      return res.status(403).json({ error: "Chỉ checker xem tổng hợp này" });
+    }
+
+    const period = parseCheckerPeriod(req.query);
+    const shiftCodeFilter = parseShiftFilter(req.query.shift);
+    const zoneId = Number(req.query.zoneId || 0) || null;
+
+    const shifts = await pool.request().query(
+      `SELECT ShiftId, ShiftCode, ShiftName, FormOpenTime, FormDeadlineTime FROM dbo.Shifts`,
+    );
+    if (!shifts.recordset.length) {
+      return res.status(404).json({ error: "Chưa có ca trong DB" });
+    }
+    const filterShift = shiftCodeFilter
+      ? shifts.recordset.find((s) => s.ShiftCode === shiftCodeFilter)
+      : null;
+
+    const reqSql = pool
+      .request()
+      .input("dateFrom", sql.Date, period.dateFrom)
+      .input("dateTo", sql.Date, period.dateTo);
+    let shiftAnd = "";
+    if (filterShift) {
+      reqSql.input("shiftId", sql.Int, filterShift.ShiftId);
+      shiftAnd = ` AND dc2.ShiftId = @shiftId`;
+    }
+    let zoneWhere = "";
+    if (zoneId) {
+      reqSql.input("zoneId", sql.Int, zoneId);
+      zoneWhere = " AND m.ZoneId = @zoneId";
+    }
+
+    const r = await reqSql.query(
+      `SELECT
+          m.MachineId AS machineId,
+          m.MachineCode AS deviceCode,
+          m.MachineName AS deviceName,
+          z.ZoneId AS zoneId,
+          z.ZoneCode AS zoneCode,
+          z.ZoneName AS zoneName,
+          dc.CheckStatus AS checkStatus,
+          dc.CheckedBy AS checkedBy,
+          dc.SubmittedAt AS checkedAt,
+          dc.CheckDate AS checkDate,
+          s.ShiftCode AS shiftCode
+       FROM dbo.Machines m
+       INNER JOIN dbo.Zones z ON z.ZoneId = m.ZoneId
+       OUTER APPLY (
+         SELECT TOP 1 dc2.CheckStatus, dc2.CheckedBy, dc2.SubmittedAt, dc2.ShiftId, dc2.CheckDate
+         FROM dbo.DailyChecks dc2
+         WHERE dc2.MachineId = m.MachineId
+           AND dc2.CheckDate >= @dateFrom
+           AND dc2.CheckDate <= @dateTo
+           AND ISNULL(dc2.CheckPass, 'worker') = 'checker'
+           ${shiftAnd}
+         ORDER BY dc2.CheckDate DESC, dc2.SubmittedAt DESC, dc2.CheckId DESC
+       ) dc
+       LEFT JOIN dbo.Shifts s ON s.ShiftId = dc.ShiftId
+       WHERE 1 = 1 ${zoneWhere}
+       ORDER BY z.ZoneCode, m.MachineCode`,
+    );
+
+    const machines = r.recordset.map((row) => {
+      let reportStatus = "unchecked";
+      if (row.checkStatus === "MISSING") reportStatus = "missing";
+      else if (row.checkStatus === "NG") reportStatus = "ng";
+      else if (row.checkStatus === "OK") reportStatus = "ok";
+      else if (!row.checkStatus) reportStatus = "unchecked";
+      return {
+        machineId: row.machineId,
+        deviceCode: row.deviceCode,
+        deviceName: row.deviceName,
+        zoneId: row.zoneId,
+        zoneCode: row.zoneCode,
+        zoneName: row.zoneName,
+        checkStatus: row.checkStatus || null,
+        reportStatus,
+        checkedBy: row.checkedBy || null,
+        checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
+        shiftCode: row.shiftCode || filterShift?.ShiftCode || null,
+        checkDate: row.checkDate
+          ? new Date(row.checkDate).toISOString().slice(0, 10)
+          : null,
+      };
+    });
+
+    const summary = {
+      total: machines.length,
+      ok: machines.filter((m) => m.reportStatus === "ok").length,
+      ng: machines.filter((m) => m.reportStatus === "ng").length,
+      missing: machines.filter((m) => m.reportStatus === "missing").length,
+      unchecked: machines.filter((m) => m.reportStatus === "unchecked").length,
+      sessionDate: period.periodLabel,
+      shiftCode: filterShift?.ShiftCode || null,
+      zoneId,
+      periodMode: period.mode,
+      dateFrom: period.dateFrom,
+      dateTo: period.dateTo,
+    };
+    const checked = summary.ok + summary.ng;
+    summary.compliance =
+      summary.total === 0 ? 0 : Math.round((checked / summary.total) * 1000) / 10;
+
+    res.json({ summary, machines });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function requireChecker(pool, userId) {
+  const user = await loadUser(pool, userId);
+  if (!user || user.userType !== USER_TYPES.CHECKER) return null;
+  return user;
+}
+
+/** Kho PDF của checker */
+app.get("/api/tablet/report-documents", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+    const pool = await getPool();
+    const user = await requireChecker(pool, userId);
+    if (!user) return res.status(403).json({ error: "Chỉ checker xem kho PDF" });
+    const rows = await listReportDocuments(userId, {
+      direction: req.query.direction ? String(req.query.direction) : undefined,
+      source: req.query.source ? String(req.query.source) : undefined,
+      shiftCode: req.query.shiftCode ? String(req.query.shiftCode) : undefined,
+      zoneCode: req.query.zoneCode ? String(req.query.zoneCode) : undefined,
+      periodKind: req.query.periodKind ? String(req.query.periodKind) : undefined,
+      year: Number(req.query.year || 0) || undefined,
+      month: Number(req.query.month || 0) || undefined,
+    });
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/tablet/report-documents/:id/file", async (req, res) => {
+  try {
+    const userId = Number(req.query.userId || 0);
+    const documentId = Number(req.params.id);
+    if (!userId || !documentId) {
+      return res.status(400).json({ error: "Thiếu userId hoặc documentId" });
+    }
+    const pool = await getPool();
+    const user = await requireChecker(pool, userId);
+    if (!user) return res.status(403).json({ error: "Không có quyền" });
+    const doc = await getOwnedDocument(userId, documentId);
+    if (!doc) return res.status(404).json({ error: "Không tìm thấy tài liệu" });
+    const abs = absoluteReportPath(doc.storagePath);
+    if (!fs.existsSync(abs)) return res.status(404).json({ error: "File không còn trên server" });
+    res.setHeader("Content-Type", doc.contentType || "application/pdf");
+    const safeName = String(doc.fileName || "report.pdf").replace(/["\r\n]/g, "_");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    );
+    res.setHeader("Content-Length", String(fs.statSync(abs).size));
+    fs.createReadStream(abs).pipe(res);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Checker lưu PDF vào kho riêng (exported) — chưa gửi CEO */
+app.post("/api/tablet/report-documents", (req, res) => {
+  reportUpload.single("file")(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message || "Upload thất bại" });
+    try {
+      const userId = Number(req.body?.userId || 0);
+      if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+      if (!req.file?.buffer?.length) return res.status(400).json({ error: "Thiếu file PDF" });
+      const pool = await getPool();
+      const user = await requireChecker(pool, userId);
+      if (!user) return res.status(403).json({ error: "Chỉ checker lưu kho PDF này" });
+
+      const meta = parseReportMeta({
+        ...req.body,
+        direction: "exported",
+        source: "checker_report",
+      });
+      const fileName = req.body?.fileName || req.file.originalname || "checker-report.pdf";
+      const saved = await insertReportDocument({
+        ownerUserId: userId,
+        direction: "exported",
+        buffer: req.file.buffer,
+        fileName,
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        fromUserType: user.userType,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: "checker_report",
+      });
+      res.status(201).json(saved);
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+});
+
+/** Checker gửi / lưu PDF báo cáo lên CEO */
+app.post("/api/tablet/report-documents/send-to-ceo", (req, res) => {
+  reportUpload.single("file")(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message || "Upload thất bại" });
+    try {
+      const userId = Number(req.body?.userId || 0);
+      if (!userId) return res.status(400).json({ error: "Thiếu userId" });
+      if (!req.file?.buffer?.length) return res.status(400).json({ error: "Thiếu file PDF" });
+      const pool = await getPool();
+      const user = await requireChecker(pool, userId);
+      if (!user) return res.status(403).json({ error: "Chỉ checker gửi báo cáo này" });
+
+      const ceoId = await findPrimaryCeoUserId();
+      if (!ceoId) return res.status(404).json({ error: "Không tìm thấy tài khoản CEO" });
+
+      const meta = parseReportMeta({
+        ...req.body,
+        direction: "sent",
+        source: "checker_report",
+      });
+      const fileName = req.body?.fileName || req.file.originalname || "checker-report.pdf";
+
+      const sent = await insertReportDocument({
+        ownerUserId: userId,
+        direction: "sent",
+        buffer: req.file.buffer,
+        fileName,
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        toUserId: ceoId,
+        fromUserType: user.userType,
+        toUserType: USER_TYPES.CEO,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: "checker_report",
+      });
+
+      const received = await insertReportDocument({
+        ownerUserId: ceoId,
+        direction: "received",
+        buffer: null,
+        storagePath: sent.storagePath,
+        fileName,
+        contentType: req.file.mimetype || "application/pdf",
+        fromUserId: userId,
+        toUserId: ceoId,
+        fromUserType: user.userType,
+        toUserType: USER_TYPES.CEO,
+        periodKind: meta.periodKind,
+        periodLabel: meta.periodLabel,
+        dateFrom: meta.dateFrom,
+        dateTo: meta.dateTo,
+        shiftCode: meta.shiftCode,
+        zoneCodes: meta.zoneCodes,
+        source: "checker_report",
+      });
+
+      res.status(201).json({ sent, received, toUserId: ceoId });
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+});
+
 void ensurePushTokensTable().catch((err) =>
   console.warn("[push] ensure table:", err.message),
 );
 void ensureReadStateTable().catch((err) =>
   console.warn("[chat-read] ensure table:", err.message),
+);
+void ensureReportDocumentsTable().catch((err) =>
+  console.warn("[report-documents] ensure table:", err.message),
 );
 
 httpServer.listen(PORT, "0.0.0.0", () => {

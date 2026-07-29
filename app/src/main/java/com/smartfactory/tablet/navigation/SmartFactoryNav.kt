@@ -19,6 +19,8 @@ import androidx.navigation.navArgument
 import com.smartfactory.tablet.components.ChatBubbleDock
 import com.smartfactory.tablet.data.ChatNotificationHelper
 import com.smartfactory.tablet.screens.ChecklistScreen
+import com.smartfactory.tablet.screens.CheckerDailySummaryScreen
+import com.smartfactory.tablet.screens.CheckerPdfVaultScreen
 import com.smartfactory.tablet.screens.DashboardScreen
 import com.smartfactory.tablet.screens.IncidentListScreen
 import com.smartfactory.tablet.screens.LoginScreen
@@ -30,6 +32,8 @@ object Routes {
     const val Zones = "zones"
     const val Dashboard = "dashboard"
     const val Incidents = "incidents"
+    const val CheckerSummary = "checker/summary"
+    const val CheckerVault = "checker/vault"
     const val Checklist = "checklist/{deviceId}"
     const val Chat = "chat/{incidentId}"
 
@@ -117,6 +121,8 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                     onLogout = ::logoutToLogin,
                     onOpenDevice = { id -> navController.navigate(Routes.checklist(id)) },
                     onOpenIncidents = { navController.navigate(Routes.Incidents) },
+                    onOpenCheckerSummary = { navController.navigate(Routes.CheckerSummary) },
+                    onOpenCheckerVault = { navController.navigate(Routes.CheckerVault) },
                     onOpenChatForDevice = { deviceId ->
                         viewModel.refreshIncidents {
                             val hit = viewModel.session.value.incidents
@@ -129,6 +135,25 @@ fun SmartFactoryNav(viewModel: AppViewModel = viewModel()) {
                             }
                         }
                     },
+                )
+            }
+
+            composable(Routes.CheckerSummary) {
+                CheckerDailySummaryScreen(
+                    session = session,
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() },
+                    onLogout = ::logoutToLogin,
+                    onOpenVault = { navController.navigate(Routes.CheckerVault) },
+                )
+            }
+
+            composable(Routes.CheckerVault) {
+                CheckerPdfVaultScreen(
+                    session = session,
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() },
+                    onLogout = ::logoutToLogin,
                 )
             }
 

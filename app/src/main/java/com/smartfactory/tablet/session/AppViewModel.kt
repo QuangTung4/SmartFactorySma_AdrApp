@@ -128,6 +128,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                     formOpenTime = shift.formOpenTime,
                                     formDeadlineTime = shift.formDeadlineTime,
                                     loading = false,
+                                    incidents = emptyList(),
                                 )
                             }
                             registerLocalPushToken(user.userId)
@@ -141,8 +142,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             _session.update { it.copy(loading = false) }
-            if (result is LoginResult.AdminNotAllowed) {
-                // clear any partial
+            if (result is LoginResult.Success) {
+                // Load DM/sự cố + socket ngay sau login (không đợi chọn zone / mở bubble)
+                bootstrapChatSession()
             }
             onDone(result)
         }
@@ -170,10 +172,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val ok = refreshDevicesInternal()
-            refreshIncidents()
-            startGlobalSocket()
+            bootstrapChatSession()
             _session.update { it.copy(loading = false) }
             onDone(ok)
+        }
+    }
+
+    /**
+     * Đảm bảo: socket + join user/zone + poll preview + danh sách chat đã tải.
+     * Gọi sau login, chọn zone, hoặc khi mở bubble — mọi role shopfloor.
+     */
+    fun bootstrapChatSession(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            startGlobalSocket()
+            refreshIncidentsInternal()
+            onDone()
         }
     }
 
@@ -370,28 +383,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshIncidents(onDone: () -> Unit = {}) {
         viewModelScope.launch {
-            val s = _session.value
-            val zoneId = s.selectedZoneId
-            val userId = s.user?.userId
-            if (zoneId == null && userId == null) {
-                onDone()
-                return@launch
-            }
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val list = ApiClient.fetchIncidents(zoneId, userId)
-                    _session.update { it.copy(incidents = list) }
-                    // Seed baseline để poll không bỏ sót tin Web lần đầu
-                    if (lastSeenActivity.isEmpty()) {
-                        lastSeenActivity = list.associate { inc ->
-                            inc.incidentId to listOfNotNull(
-                                inc.lastMessageAt, inc.lastActivityAt, inc.lastMessage,
-                            ).joinToString("|")
-                        }
-                    }
-                }.onFailure { showToast(it.message ?: "Không tải được sự cố") }
-            }
+            refreshIncidentsInternal()
             onDone()
+        }
+    }
+
+    private suspend fun refreshIncidentsInternal() {
+        val s = _session.value
+        val zoneId = s.selectedZoneId
+        val userId = s.user?.userId
+        if (zoneId == null && userId == null) return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val list = ApiClient.fetchIncidents(zoneId, userId)
+                _session.update { it.copy(incidents = list) }
+                // Seed / merge baseline để poll không bỏ sót tin Web lần đầu
+                val merged = lastSeenActivity.toMutableMap()
+                for (inc in list) {
+                    if (!merged.containsKey(inc.incidentId)) {
+                        merged[inc.incidentId] = listOfNotNull(
+                            inc.lastMessageAt, inc.lastActivityAt, inc.lastMessage,
+                        ).joinToString("|")
+                    }
+                }
+                lastSeenActivity = merged
+            }.onFailure { showToast(it.message ?: "Không tải được sự cố") }
         }
     }
 
@@ -406,7 +422,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val userId = _session.value.user?.userId
             if (userId != null) {
                 withContext(Dispatchers.IO) {
-                    runCatching { ApiClient.markChatRead(userId, incidentId) }
+                    runCatching {
+                        val convId = _session.value.incidents
+                            .find { it.incidentId == incidentId }
+                            ?.conversationId
+                        ApiClient.markChatRead(userId, incidentId, convId)
+                    }
                 }
                 refreshIncidents()
             }
@@ -426,6 +447,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         stopChatPolling()
         _peerTyping.value = null
         _session.update { it.copy(activeIncidentId = null, chatMessages = emptyList()) }
+    }
+
+    /** Checker → mở (hoặc tạo) DM với CEO. */
+    fun startDirectChatWithCeo(onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val userId = _session.value.user?.userId
+            if (userId == null) {
+                onDone(false)
+                return@launch
+            }
+            val roomId = withContext(Dispatchers.IO) {
+                try {
+                    val peers = ApiClient.directPeers(userId)
+                    val ceo = peers.firstOrNull()
+                    if (ceo == null) {
+                        showToast("Không tìm thấy CEO")
+                        return@withContext null
+                    }
+                    val id = ApiClient.createDirectChat(userId, ceo.first)
+                    val list = ApiClient.fetchIncidents(
+                        _session.value.selectedZoneId,
+                        userId,
+                    )
+                    _session.update { it.copy(incidents = list) }
+                    id
+                } catch (e: Exception) {
+                    showToast(e.message ?: "Không mở được chat CEO")
+                    null
+                }
+            }
+            if (roomId != null) {
+                openIncidentChat(roomId)
+                onDone(true)
+            } else {
+                onDone(false)
+            }
+        }
     }
 
     fun onChatDraftChanged(draft: String, chatLocked: Boolean) {
@@ -589,6 +647,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun joinTypingRoom(incidentId: String) {
+        // Direct DM dùng conversation room — typing indicator incident-based nên bỏ qua
+        if (incidentId.startsWith("c-")) return
         val (userId, username, userType) = typingMeta()
         SocketClient.setTypingListener { event ->
             if (event.incidentId != incidentId) return@setTypingListener
@@ -616,13 +676,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun leaveTypingRoom(incidentId: String?) {
-        if (incidentId == null) return
+        if (incidentId == null || incidentId.startsWith("c-")) return
         val (userId, _, _) = typingMeta()
         SocketClient.leaveIncident(incidentId, userId)
         SocketClient.setTypingListener(null)
     }
 
     private fun signalTyping(incidentId: String) {
+        if (incidentId.startsWith("c-")) return
         val (userId, username, userType) = typingMeta()
         typingActive = true
         SocketClient.typingStart(incidentId, userId, username, userType)
@@ -634,6 +695,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopTyping(incidentId: String?) {
+        if (incidentId != null && incidentId.startsWith("c-")) return
         typingIdleJob?.cancel()
         typingIdleJob = null
         if (incidentId == null || !typingActive) {
@@ -689,22 +751,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (u != null) SocketClient.joinUser(u)
                     val activeId = _session.value.activeIncidentId
                     if (activeId != null) stopChatPolling()
+                    // Đồng bộ list khi socket vừa (re)connect — bắt tin miss lúc offline
+                    viewModelScope.launch { refreshIncidentsInternal() }
                 }
             }
             SocketClient.setMessageListener { event -> handleRealtimeMessage(event) }
             SocketClient.setConversationListener { event ->
-                viewModelScope.launch { refreshIncidents() }
+                viewModelScope.launch { refreshIncidentsInternal() }
                 // Zone also gets conversation:updated — use for preview if message present
                 if (event.message != null) handleRealtimeMessage(event)
             }
             SocketClient.setResolvedListener {
-                viewModelScope.launch { refreshIncidents() }
+                viewModelScope.launch { refreshIncidentsInternal() }
                 val activeId = _session.value.activeIncidentId
-                if (activeId != null && activeId == it.incidentId) {
+                if (activeId != null &&
+                    (activeId == it.incidentId ||
+                        (!it.conversationId.isNullOrBlank() && activeId == "c-${it.conversationId}"))
+                ) {
                     viewModelScope.launch { refreshMessagesInternal(activeId) }
                 }
             }
             SocketClient.connect()
+            startIncidentWatch()
+        } else if (incidentWatchJob?.isActive != true) {
+            // Watch bị dừng (edge) — khởi động lại mà không reset socket
             startIncidentWatch()
         }
         if (zoneId != null) SocketClient.joinZone(zoneId, userId)
@@ -726,14 +796,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         stopIncidentWatch()
         incidentWatchJob = viewModelScope.launch {
             while (isActive) {
+                val userId = _session.value.user?.userId
                 val zoneId = _session.value.selectedZoneId
-                if (zoneId == null) {
+                // Cần ít nhất userId (DM checker↔CEO) hoặc zoneId (sự cố theo bộ phận)
+                if (userId == null && zoneId == null) {
                     delay(INCIDENT_WATCH_MS)
                     continue
                 }
                 val prev = lastSeenActivity
                 val list = withContext(Dispatchers.IO) {
-                    runCatching { ApiClient.fetchIncidents(zoneId, _session.value.user?.userId) }.getOrNull()
+                    runCatching { ApiClient.fetchIncidents(zoneId, userId) }.getOrNull()
                 }
                 if (list == null) {
                     delay(INCIDENT_WATCH_MS)
@@ -751,9 +823,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (activeId == inc.incidentId) continue
                     val old = prev[inc.incidentId]
                     if (old == null || old != stamp) {
+                        val title = if (inc.isDirect) {
+                            "CEO · ${inc.deviceName.ifBlank { inc.deviceCode }}"
+                        } else {
+                            inc.deviceCode.ifBlank { "Chat sự cố" }
+                        }
                         showHeadsUp(
                             incidentId = inc.incidentId,
-                            title = inc.deviceCode.ifBlank { "Chat sự cố" },
+                            title = title,
                             body = inc.lastMessage!!,
                         )
                     }
@@ -792,19 +869,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleRealtimeMessage(event: SocketClient.MessageEvent) {
         val msg = event.message ?: return
+        val roomKey = when {
+            !event.incidentId.isNullOrBlank() && event.incidentId != "null" -> event.incidentId
+            !event.conversationId.isNullOrBlank() -> "c-${event.conversationId}"
+            else -> return
+        }
         val activeId = _session.value.activeIncidentId
-        if (activeId != null && activeId == event.incidentId) {
+        if (activeId != null && (activeId == roomKey || activeId == event.incidentId)) {
             _session.update { sess ->
                 if (sess.chatMessages.any { it.id == msg.id }) sess
                 else sess.copy(chatMessages = sess.chatMessages + msg)
             }
             val stamp = listOfNotNull(msg.createdAt, msg.text).joinToString("|")
-            lastSeenActivity = lastSeenActivity + (event.incidentId to stamp)
+            lastSeenActivity = lastSeenActivity + (roomKey to stamp)
             // Đang xem thread → đánh dấu đã đọc
             val userId = _session.value.user?.userId
             if (userId != null) {
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching { ApiClient.markChatRead(userId, event.incidentId) }
+                    runCatching {
+                        ApiClient.markChatRead(userId, roomKey, event.conversationId)
+                    }
                     refreshIncidents()
                 }
             }
@@ -819,18 +903,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _session.update { sess ->
             sess.copy(
                 incidents = sess.incidents.map { inc ->
-                    if (inc.incidentId == event.incidentId)
+                    if (inc.incidentId == roomKey ||
+                        (event.conversationId != null && inc.conversationId == event.conversationId)
+                    ) {
                         inc.copy(unreadCount = inc.unreadCount + 1)
-                    else inc
+                    } else {
+                        inc
+                    }
                 },
             )
         }
         val title = event.previewSenderName?.ifBlank { null }
             ?: msg.senderName.ifBlank { "Chat sự cố" }
         val body = event.previewLastMessage ?: msg.text
-        showHeadsUp(event.incidentId, title, body, messageId = msg.id)
+        showHeadsUp(roomKey, title, body, messageId = msg.id)
         val stamp = listOfNotNull(msg.createdAt, msg.text).joinToString("|")
-        lastSeenActivity = lastSeenActivity + (event.incidentId to stamp)
+        lastSeenActivity = lastSeenActivity + (roomKey to stamp)
         viewModelScope.launch { refreshIncidents() }
     }
 

@@ -45,6 +45,7 @@ import com.smartfactory.tablet.data.ContentLabels
 import com.smartfactory.tablet.data.Device
 import com.smartfactory.tablet.data.DeviceSessionState
 import com.smartfactory.tablet.data.DeviceWorkStatus
+import com.smartfactory.tablet.data.UserType
 import com.smartfactory.tablet.session.AppViewModel
 import com.smartfactory.tablet.theme.Danger
 import com.smartfactory.tablet.theme.DangerSoft
@@ -66,6 +67,8 @@ fun DashboardScreen(
     onOpenDevice: (String) -> Unit,
     onOpenIncidents: () -> Unit,
     onOpenChatForDevice: (String) -> Unit,
+    onOpenCheckerSummary: () -> Unit = {},
+    onOpenCheckerVault: () -> Unit = {},
 ) {
     LaunchedEffect(session.selectedZoneId) {
         if (session.selectedZoneId != null) viewModel.refreshDashboard()
@@ -134,6 +137,29 @@ fun DashboardScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
+                val name = ContentLabels.tablet(session.user?.username)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Primary.copy(alpha = 0.08f))
+                        .border(1.dp, Primary.copy(alpha = 0.2f), RoundedCornerShape(12.dp))
+                        .padding(14.dp),
+                ) {
+                    Text(
+                        "Xin chào $name",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = OnSurface,
+                    )
+                    Text(
+                        "Hôm nay · $todo công việc · $ngCount cảnh báo · ${todo + draft} thiết bị cần kiểm tra",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Muted,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 ShiftBanner(
                     shiftLabel = session.shiftLabel,
                     sessionDate = session.sessionDate,
@@ -151,6 +177,29 @@ fun DashboardScreen(
                     StatCard("NG", ngCount, DangerSoft, Danger, Modifier.weight(1f))
                     StatCard("Chưa kiểm", todo + draft, WarningSoft, Warning, Modifier.weight(1f))
                     StatCard("Quá hạn", missed, Surface, OnSurface, Modifier.weight(1f))
+                }
+            }
+            if (session.user?.userType == UserType.Checker) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        CheckerReportEntryCard(
+                            title = "Tổng hợp ca / ngày / tháng",
+                            subtitle = "Xem số liệu → Xuất PDF hoặc Gửi CEO",
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(onClick = onOpenCheckerSummary),
+                        )
+                        CheckerReportEntryCard(
+                            title = "Kho PDF đã xuất / gửi",
+                            subtitle = "Mở lại file đã lưu trên server",
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(onClick = onOpenCheckerVault),
+                        )
+                    }
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -190,6 +239,25 @@ fun DashboardScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun CheckerReportEntryCard(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Primary.copy(alpha = 0.08f))
+            .border(1.dp, Primary.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = Primary)
+        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = Muted)
     }
 }
 

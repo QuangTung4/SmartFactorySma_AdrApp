@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -47,6 +48,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -176,8 +178,17 @@ fun ChatBubbleDock(
     val active = session.incidents.find { it.incidentId == activeIncidentId }
     val locked = active?.chatLocked == true || active?.incidentStatus == "resolved"
 
-    LaunchedEffect(session.selectedZoneId) {
-        if (session.selectedZoneId != null) viewModel.refreshIncidents()
+    LaunchedEffect(session.user?.userId, session.selectedZoneId) {
+        if (session.user?.userId != null) {
+            viewModel.bootstrapChatSession()
+        }
+    }
+
+    // Mỗi lần mở panel list → sync lại (tránh list trống sau logout/login)
+    LaunchedEffect(open) {
+        if (open && session.user?.userId != null) {
+            viewModel.refreshIncidents()
+        }
     }
 
     LaunchedEffect(focusId) {
@@ -407,6 +418,8 @@ fun ChatBubbleDock(
                         Column(Modifier.weight(1f)) {
                             Text(
                                 when {
+                                    active != null && active.isDirect ->
+                                        "CEO · ${active.deviceName.ifBlank { active.deviceCode }}"
                                     active != null -> "Quản lý · ${active.deviceCode}"
                                     else -> "Chat sự cố"
                                 },
@@ -446,6 +459,21 @@ fun ChatBubbleDock(
                     }
 
                     if (activeIncidentId == null) {
+                        if (session.user?.userType == UserType.Checker) {
+                            TextButton(
+                                onClick = { viewModel.startDirectChatWithCeo() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.textButtonColors(contentColor = Primary),
+                            ) {
+                                Text(
+                                    "Nhắn CEO…",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -481,7 +509,11 @@ fun ChatBubbleDock(
                         if (filtered.isEmpty()) {
                             Text(
                                 if (session.incidents.isEmpty()) {
-                                    "Chưa có sự cố NG. Gửi checklist NG để tạo phòng chat."
+                                    if (session.user?.userType == UserType.Checker) {
+                                        "Chưa có phòng chat. Bấm “Nhắn CEO…” hoặc gửi checklist NG."
+                                    } else {
+                                        "Chưa có sự cố NG. Gửi checklist NG để tạo phòng chat."
+                                    }
                                 } else {
                                     "Không có kết quả tìm kiếm."
                                 },
@@ -776,9 +808,11 @@ fun ChatBubbleDock(
 @Composable
 private fun DockIncidentRow(inc: IncidentSummary, onClick: () -> Unit) {
     val openRoom = inc.isOpen || (inc.isActive && inc.incidentStatus != "resolved")
-    val statusLabel = when (inc.incidentStatus) {
-        "resolved" -> "Đã sửa xong"
-        "processing" -> "Đang xử lý"
+    val statusLabel = when {
+        inc.isDirect && openRoom -> "Đang mở"
+        inc.isDirect -> "Đã đóng"
+        inc.incidentStatus == "resolved" -> "Đã sửa xong"
+        inc.incidentStatus == "processing" -> "Đang xử lý"
         else -> "Chờ xử lý"
     }
     val unread = inc.unreadCount
@@ -799,7 +833,11 @@ private fun DockIncidentRow(inc: IncidentSummary, onClick: () -> Unit) {
             verticalAlignment = Alignment.Top,
         ) {
             Text(
-                inc.deviceName.ifBlank { inc.deviceCode },
+                if (inc.isDirect) {
+                    "CEO · ${inc.deviceName.ifBlank { inc.deviceCode }}"
+                } else {
+                    inc.deviceName.ifBlank { inc.deviceCode }
+                },
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = OnSurface,
@@ -842,7 +880,11 @@ private fun DockIncidentRow(inc: IncidentSummary, onClick: () -> Unit) {
             }
         }
         Text(
-            listOfNotNull(inc.deviceCode, inc.zoneName).joinToString(" · "),
+            if (inc.isDirect) {
+                inc.reason ?: "Chat nội bộ"
+            } else {
+                listOfNotNull(inc.deviceCode, inc.zoneName).joinToString(" · ")
+            },
             style = MaterialTheme.typography.labelMedium,
             fontSize = 11.sp,
             color = Muted,
